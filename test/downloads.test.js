@@ -1,0 +1,133 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Downloads } from '../downloads.js'
+
+const body = Buffer.from('GGUF-fixture-weights')
+const src = { repo: 'owner/repo', revision: 'f'.repeat(40), name: 'quant/a.gguf', size: body.length, sha256: createHash('sha256').update(body).digest('hex') }
+const info = (d = src) => Response.json([{ path: d.name, type: 'file', size: d.size, lfs: { size: d.size, oid: d.sha256 } }])
+async function setup(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-model-store-test-'))
+  const stores = []
+  t.after(async () => {
+    await Promise.all(stores.map(s => s.close()))
+    if (path.dirname(root) === os.tmpdir().replace(/\/$/, '') && path.basename(root).startsWith('dsh-model-store-test-')) await fs.rm(root, { recursive: true })
+  })
+  return { root, open(request, space) { const s = new Downloads(root, { request, space }); stores.push(s); return s } }
+}
+async function wait(store, pred) {
+  for (let i = 0; i < 350; i++) {
+    const j = (await store.list())[0]
+    if (j && pred(j)) return j
+    await delay(10)
+  }
+  assert.fail(`Timed out: ${JSON.stringify(await store.list())}`)
+}
+
+function hub(file, d = src) {
+  return async (url, options) => {
+    if (url.includes('/paths-info/')) {
+      assert.equal(url, `https://huggingface.co/api/models/${d.repo}/paths-info/${d.revision}`)
+      assert.equal(options.body.get('paths'), d.name)
+      return info(d)
+    }
+    assert.equal(url, `https://huggingface.co/${d.repo}/resolve/${d.revision}/${d.name}`)
+    return file(options)
+  }
+}
+
+test('deduplicates, publishes verified bytes, restores without network', async t => {
+  const { open } = await setup(t); let calls = 0
+  const a = open(hub(() => { calls++; return new Response(body) }))
+  const [j,k] = await Promise.all([a.start(src), a.start(src)])
+  assert.equal(j.id, k.id)
+  const done = await wait(a, j => j.status === 'completed')
+  assert.deepEqual(await fs.readFile(done.path), body); assert.equal(calls, 1)
+  await a.close(); const b = open(() => assert.fail('unexpected network'))
+  assert.deepEqual(await b.list(), [done]); assert.deepEqual(await b.start(src), done)
+})
+
+test('verified receipt survives crash just before publication; rejects replaced file', async t => {
+  const { root, open } = await setup(t)
+  const a = open(hub(() => new Response(body))); await a.start(src)
+  const job = await wait(a, j => j.status === 'completed'); await a.close()
+  const dir = path.join(root, job.id), part = path.join(dir, 'model.part')
+  assert.equal(job.path, path.join(dir, 'model.gguf'))
+  await fs.rename(job.path, part) // Recreate the pre-publication state.
+  const b = open(hub(() => assert.fail('full partial must not download again')))
+  assert.equal((await b.list())[0].status, 'paused'); await b.start(src)
+  await wait(b, j => j.status === 'completed'); await b.close()
+  const replacement = path.join(dir, 'replacement')
+  await fs.writeFile(replacement, Buffer.alloc(src.size))
+  await fs.rename(replacement, job.path)
+  const c = open(hub(() => assert.fail('existing destination must not be overwritten')))
+  assert.notEqual((await c.list())[0].status, 'completed'); await c.start(src)
+  assert.match((await wait(c, j => j.status === 'error')).error, /already exists/)
+})
+
+for (const mode of ['range', 'ignored', 'invalid']) test(`partial restart: ${mode} range response`, async t => {
+  const { open } = await setup(t)
+  const a = open(hub(() => new Response(body.subarray(0, 6))))
+  await a.start(src)
+  assert.equal((await wait(a, j => j.status === 'error')).received, 6)
+  await a.close()
+  const b = open(hub(({ headers }) => {
+    assert.equal(headers.range, 'bytes=6-')
+    if (mode === 'ignored') return new Response(body)
+    return new Response(body.subarray(6), { status: 206, headers: { 'content-range': `bytes ${mode === 'invalid' ? 0 : 6}-${body.length - 1}/${body.length}` } })
+  }))
+  assert.equal((await b.list())[0].status, 'paused'); await b.start(src)
+  const end = await wait(b, j => j.status !== 'downloading')
+  if (mode === 'invalid') { assert.match(end.error, /Content-Range/); assert.equal(end.received, 6) }
+  else { assert.equal(end.status, 'completed'); assert.deepEqual(await fs.readFile(end.path), body) }
+})
+
+test('pause and close abort active transfers; resume only on explicit start', async t => {
+  const { open } = await setup(t)
+  const a = open(hub(({signal}) => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(body.subarray(0, 3)); signal.addEventListener('abort', () => controller.error(Error('aborted')), {once:true})
+    }
+  }))))
+  const job = await a.start(src); await wait(a, j => j.received === 3)
+  assert.equal((await a.pause(job.id)).status, 'paused')
+  await a.start(src); await a.close()
+  assert.equal((await a.list())[0].status, 'paused'); await assert.rejects(a.start(src), /closed/)
+})
+
+test('rejects bad metadata, malformed identity and unsafe paths', async t => {
+  const { open } = await setup(t)
+  const a = open(url => { assert.ok(url.includes('paths-info')); return info({...src, sha256: '0'.repeat(64)}) })
+  for (const override of [{name:'../escape.gguf'}, {name:'c:\\escape.gguf'}, {repo:'a/../../b'}, {revision:'main'}, {size:-4}]) await assert.rejects(a.start({...src, ...override}))
+  await a.start(src); assert.match((await wait(a,j => j.status === 'error')).error,/metadata/)
+})
+
+test('corruption never publishes; discards corrupt bytes and permits retry', async t => {
+  const { open } = await setup(t); let attempts = 0
+  const a = open(hub(() => new Response(++attempts === 1 ? Buffer.alloc(body.length) : body)))
+  await a.start(src); const j = await wait(a, j => j.status === 'error')
+  assert.match(j.error, /SHA-256/); assert.equal(j.received, 0); await assert.rejects(fs.stat(j.path), {code:'ENOENT'})
+  await a.start(src); await wait(a,j => j.status === 'completed')
+})
+
+test('preflights free space and preserves collisions', async t => {
+  const { open } = await setup(t)
+  const a = open(hub(() => assert.fail('no bytes expected')), async () => ({bavail:0n,bsize:4096n}))
+  await a.start(src); const j = await wait(a, j => j.status === 'error'); assert.match(j.error, /free disk/)
+  await fs.writeFile(j.path, 'keep'); await a.start(src)
+  assert.match((await wait(a, j => j.status === 'error')).error,/already exists/); assert.equal(await fs.readFile(j.path, 'utf8'),'keep')
+})
+
+test('refuses redirected private hosts and symlink partial files', async t => {
+  const { open, root } = await setup(t)
+  const a = open(hub(() => new Response(null, {status:302, headers:{location:'https://localhost/secret'}})))
+  await a.start(src); const job = await wait(a,j => j.status === 'error'); assert.match(job.error,/redirect/)
+  const victim = path.join(root, 'keep'), partial = path.join(path.dirname(job.path), 'model.part')
+  assert.equal(path.dirname(partial), path.join(root, job.id)); await fs.unlink(partial)
+  await fs.writeFile(victim, 'keep'); await fs.symlink(victim, partial)
+  await a.start(src); assert.match((await wait(a,j=>j.status === 'error')).error,/unsafe/); assert.equal(await fs.readFile(victim,'utf8'),'keep')
+})

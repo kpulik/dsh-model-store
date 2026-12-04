@@ -1,0 +1,4 @@
+- insert:
+    - id: model-store
+      name: dsh-model-store
+      config: {}
