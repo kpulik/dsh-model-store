@@ -13,6 +13,18 @@ test('search encodes query, skips invalid and gated IDs',async t => {
   assert.deepEqual(await search('x&sort=likes'),[{id:repo,downloads:32}]);
   await assert.rejects(search('\n'),/Invalid model search/);
 });
+test('chosen order is sent to the Hub before limiting results', async t => {
+  mock(t, u => { assert.equal(u.searchParams.get('sort'),'lastModified'); return Response.json([]); });
+  await search('qwen','lastModified');
+  await assert.rejects(search('qwen','invalid'), /search order/);
+});
+
+test('model page URLs search the Hub without following caller-provided URLs', async t => {
+  mock(t,u => { assert.equal(u.pathname,'/api/models/'+repo); return Response.json({id:repo,tags:['gguf']}); });
+  assert.equal((await search('https://huggingface.co/'+repo+'/'))[0].id,repo);
+  for (const url of ['https://example.com/'+repo, 'https://huggingface.co/'+repo+'/tree/main','https://huggingface.co/'+repo+'?revision=other']) await assert.rejects(search(url),/model page URL/);
+});
+
 test('details pins files, rejects helpers, shards, unsafe names and inconsistent hashes/sizes',async t => {
   mock(t,u => { assert.equal(u.pathname,'/api/models/'+repo); assert.equal(u.searchParams.get('blobs'),'true'); return Response.json({id:repo,sha:revision,config,siblings:[...['m-q4.gguf','../m.gguf','m-00001-of-00002.gguf','mmproj-F16.gguf','adapter.gguf','m-MTP-f16.gguf','vocab.gguf','m.imatrix.gguf','nul.gguf','test.bin','sub/m.gguf'].map(x => sibling(x)),{...sibling('bad.gguf'),size:999},{...sibling('bad2.gguf'),lfs:{size:234,sha256:'abc'}}]}); });
   assert.deepEqual(await details(repo),{repo,revision,files:[{name:'m-q4.gguf',size:234,sha256}],config});

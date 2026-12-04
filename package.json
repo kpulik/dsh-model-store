@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-store",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Find public GGUF models on Hugging Face, estimate memory and download verified weights from DeepSeek Harness.",
   "private": true,
   "icon": "./icon.svg",

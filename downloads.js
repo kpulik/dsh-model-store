@@ -17,7 +17,7 @@ function descriptor({ repo, revision, name, size, sha256 }) {
   return { repo, revision, name, size, sha256 }
 }
 const key = (d) => digest(JSON.stringify([d.repo, d.revision, d.name]))
-const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, error }) => ({ id, repo, revision, name, size, sha256, received, status, path, error })
+const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, part, error }) => ({ id, repo, revision, name, size, sha256, received, status, path, removePath: status === 'completed' ? path : part, error })
 const locate = (root, d) => {
   const id = key(d), dir = path.join(root, id)
   // Never use a Hub path component as a directory or a writable host filename.
@@ -40,13 +40,19 @@ async function ensureDir(dir) {
   if (!(await fs.lstat(dir)).isDirectory()) throw Error('Refusing unsafe library directory')
 }
 
+const bigStat = (p) => fs.lstat(p, { bigint: true }).catch(absence)
+const inode = (s) => `${s.dev}:${s.ino}:${s.birthtimeNs}`
 const stamp = (s) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`
 
 async function persist(job, verified = null) {
   const temp = path.join(job.dir, `source-${randomUUID()}.tmp`)
-  await fs.writeFile(temp, JSON.stringify({ ...descriptor(job), verified }), { flag: 'wx', mode: 0o600 })
+  const previous = await bigStat(job.meta)
+  if (previous && (!previous.isFile() || stamp(previous) !== job.receipt)) throw Error('Refusing to replace unknown receipt')
+  await fs.writeFile(temp, JSON.stringify({ ...descriptor(job), partial: job.partial, verified }), { flag: 'wx', mode: 0o600 })
+  const receipt = stamp(await bigStat(temp))
   // Commit the tiny receipt atomically. Path is a fixed child of a checked directory.
   await fs.rename(temp, job.meta)
+  job.receipt = receipt; job.verified = verified
 }
 
 async function checkSource(d, request, signal) {
@@ -92,9 +98,12 @@ export class Downloads {
       if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) continue
       try {
         const fd = await safeFile(path.join(this.root, entry.name, 'source.json'), C.O_RDONLY)
-        let data
-        try { if ((await fd.stat()).size > 8192) continue; data = JSON.parse(await fd.readFile('utf8')) } finally { await fd.close() }
-        const d = descriptor(data), j = { ...d, ...locate(this.root, d), error: null }
+        let data, receipt
+        try {
+          const s = await fd.stat({ bigint: true }); if (s.size > 8192n) continue
+          receipt = stamp(s); data = JSON.parse(await fd.readFile('utf8'))
+        } finally { await fd.close() }
+        const d = descriptor(data), j = { ...d, ...locate(this.root, d), receipt, verified: data.verified, partial: data.partial, error: null }
         if (j.id !== entry.name) continue
         const final = await fs.lstat(j.path, { bigint: true }).catch(absence), part = await stat(j.part)
         if (final?.isFile() && final.size === BigInt(j.size) && data.verified === stamp(final)) {
@@ -113,6 +122,7 @@ export class Downloads {
     if (this.closed) throw Error('Downloader is closed')
     const locations = locate(this.root, d)
     let j = this.jobs.get(locations.id)
+    if (j?.removing) throw Error('Removal in progress')
     if (j && (j.size !== d.size || j.sha256 !== d.sha256)) throw Error('Conflicting metadata at pinned revision')
     if (j?.task || j?.status === 'completed') return snapshot(j)
     if (!j) { j = { ...d, ...locations, received: 0 }; this.jobs.set(j.id, j) }
@@ -128,6 +138,51 @@ export class Downloads {
     if (!j) throw Error('Unknown download')
     j.ctrl?.abort(); await j.task; return snapshot(j)
   }
+  async remove(id, kind) {
+    if (kind !== 'model' && kind !== 'transfer') throw Error('Expected removal kind: model or transfer')
+    await this.init()
+    const j = this.jobs.get(id)
+    if (this.closed || !j) throw Error('Unknown download or closed store')
+    if (j.removing) throw Error('Removal in progress')
+    const completed = j.status === 'completed'
+    if (completed !== (kind === 'model')) throw Error('Removal confirmation is stale; check the current download status')
+    j.removing = true
+    try {
+      j.ctrl?.abort(); await j.task
+      if (!completed && j.status === 'completed') throw Error('Download completed; confirm deletion of the library file instead')
+      // Only operate on this registered job's deterministic paths, never caller paths.
+      const loc = locate(this.root, j)
+      if (id !== loc.id || path.dirname(loc.dir) !== this.root) throw Error('Invalid download identity')
+      const parents = async () => {
+        const root = await stat(this.root)
+        if (root && !root.isDirectory()) throw Error('Refusing unsafe library root')
+        const dir = await stat(loc.dir)
+        if (dir && !dir.isDirectory()) throw Error('Refusing unsafe download directory')
+      }
+      await parents()
+      const candidates = [
+        [loc.path, s => completed && !!j.verified && stamp(s) === j.verified],
+        [loc.part, s => inode(s) === j.partial || (!!j.verified && stamp(s) === j.verified)],
+        [loc.meta, s => s.nlink === 1n && stamp(s) === j.receipt]
+      ]
+      const checked = async ([p, owned]) => {
+        const s = await bigStat(p)
+        if (s && (!s.isFile() || !owned(s))) throw Error('Refusing to remove replaced or unmanaged file: ' + path.basename(p))
+        return s
+      }
+      // Fail before modifying any known files if a receipt or weight was replaced.
+      const [final, part] = await Promise.all(candidates.map(checked))
+      const crashPair = final && part && inode(final) === inode(part) && final.nlink === 2n && part.nlink === 2n
+      if (!crashPair && [final, part].some(s => s && s.nlink !== 1n)) throw Error('Refusing to remove multiply linked file')
+      for (const item of candidates) {
+        await parents()
+        if (await checked(item)) await fs.unlink(item[0])
+      }
+      // Never recursively clean this directory; leave unrelated user files intact.
+      this.jobs.delete(id)
+      return { id, removed: true }
+    } finally { delete j.removing }
+  }
   async close() {
     this.closed = true
     const tasks = [...this.jobs.values()].map(j => { j.ctrl?.abort(); return j.task })
@@ -139,9 +194,14 @@ export class Downloads {
     await ensureDir(this.root)
     await ensureDir(j.dir)
     if (await stat(j.path)) throw Error('Destination already exists; not overwriting')
-    await persist(j)
-    const fd = await safeFile(j.part, C.O_RDWR | C.O_CREAT)
+    const prev = await bigStat(j.part)
+    if (prev && j.receipt && !j.partial && !j.verified) throw Error(`Untracked legacy partial. Move it aside before retrying: ${j.part}`)
+    if (prev && (!prev.isFile() || (inode(prev) !== j.partial && stamp(prev) !== j.verified))) throw Error('Refusing unsafe or replaced partial')
+    const fd = await safeFile(j.part, C.O_RDWR | (prev ? 0 : C.O_CREAT | C.O_EXCL))
     try {
+      const opened = await fd.stat({ bigint: true })
+      if (prev && inode(prev) !== inode(opened)) throw Error('Partial file changed during open')
+      j.partial = inode(opened); await persist(j)
       let offset = (await fd.stat()).size
       if (offset > j.size) throw Error('Partial file is larger than the pinned file')
       j.received = offset

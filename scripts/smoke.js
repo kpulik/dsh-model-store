@@ -37,7 +37,14 @@ try {
   await store.close();
   reopened = new Downloads(root);
   assert.ok((await reopened.list()).some(j => j.id === job.id && j.status === 'completed'));
-  console.log(JSON.stringify({ repo, revision: entry.revision, name: file.name, verifiedBytes: bytes.length, sha256: file.sha256, estimate: fit, persisted: true }, null, 2));
+  // Delete only the model this run downloaded, under its unique temporary root.
+  assert.equal(await realpath(job.path), join(root, initial.id, 'model.gguf'));
+  assert.deepEqual(await reopened.remove(initial.id, 'model'), { id: initial.id, removed: true });
+  await assert.rejects(readFile(job.path), { code: 'ENOENT' });
+  await reopened.close();
+  reopened = new Downloads(root);
+  assert.equal((await reopened.list()).length, 0, 'deleted model must not reappear');
+  console.log(JSON.stringify({ repo, revision: entry.revision, name: file.name, verifiedBytes: bytes.length, sha256: file.sha256, estimate: fit, persisted: true, removed: true }, null, 2));
 } finally {
   await (reopened || store).close();
   const target = await realpath(root);

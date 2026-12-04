@@ -1,1 +1,1 @@
-{"meta":{"title":"Model store","description":"Open Model store to search Hugging Face, compare estimated memory requirements and download public GGUF files to this computer. Downloads do not load a model or switch your chat provider."}}
+{"meta":{"title":"Model store","description":"Find public GGUF models, compare memory estimates and manage verified downloads. Pause transfers or remove files from the local library without changing your chat provider."}}

@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { apply } from '../index.js';
+import { Downloads } from '../downloads.js';
 
 function harness(mode='read-only', approval) {
   const box = {}, exec = {agent:{session:{}},callId:'call',signal:new AbortController().signal};
@@ -8,10 +12,10 @@ function harness(mode='read-only', approval) {
   apply(ctx); return {...box,exec};
 }
 const revision = 'a'.repeat(40), id = '1'.repeat(64);
-test('publishes six matching methods; RPC rejects nonowners and missing scope', async () => {
+test('publishes matching methods; RPC rejects nonowners and missing scope', async () => {
   const {modelStore:s,d,close} = harness();
   assert.equal(s.typertRemote.service,s);
-  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','state','start','pause','resume']);
+  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','state','start','pause','resume','remove']);
   for(const desc of d.invocations) {
     assert.equal(typeof s[desc.method],'function');
     for (const principal of [undefined,{kind:'guest'}]) {
@@ -26,8 +30,8 @@ test('all library changes fail closed before execution', async () => {
     for(const decision of [undefined,'rejected','cancelled','unavailable','unexpected']) {
       const requests = [];
       const {tool,exec,close} = harness(mode, decision && {request:r=>{requests.push(r);return decision}});
-      for(const args of [{action:'start',repo:'a/b',revision,name:'m.gguf'},{action:'pause',id},{action:'resume',id}]) await assert.rejects(tool.execute(args,exec),/approv/);
-      assert.equal(requests.length,decision ? 3 : 0);
+      for(const args of [{action:'start',repo:'a/b',revision,name:'m.gguf'},{action:'pause',id},{action:'resume',id},{action:'remove',id,kind:'model'}]) await assert.rejects(tool.execute(args,exec),/approv/);
+      assert.equal(requests.length,decision ? 4 : 0);
       assert.ok(requests.every(r=>r.agent===exec.agent && r.callId===exec.callId));
       await close();
     }
@@ -39,6 +43,53 @@ test('approval grants exactly one operation, cancellation still wins', async () 
   await assert.rejects(tool.execute({action:'pause',id:'invalid'},exec),/Invalid download ID/);
   await assert.rejects(tool.execute({action:'pause',id:'invalid'},exec),/not approved/);
   ctrl.abort(); await assert.rejects(tool.execute({action:'search',query:''},{...exec,signal:ctrl.signal}),{name:'AbortError'});
+  await close();
+});
+test('remove validates the exact ID and never accepts filesystem paths', async t => {
+  const calls = [];
+  const fake = async (id,kind) => { calls.push([id,kind]); return {removed:id}; };
+  // Stand in for the manager method; no actual library access or deletion.
+  t.mock.method(Downloads.prototype,'remove',fake);
+  const {tool,exec,modelStore,close} = harness('danger-full-access');
+  const owner = {ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+  await assert.rejects(tool.execute({action:'remove',id:'../other',kind:'transfer'},exec),/Invalid download ID/);
+  await assert.rejects(tool.execute({action:'remove',id,path:'/tmp/other',kind:'model'},exec),/Invalid model_store/);
+  await assert.rejects(tool.execute({action:'remove',id},exec),/kind/);
+  await assert.rejects(tool.execute({action:'remove',id,kind:'any'},exec),/kind/);
+  await assert.rejects(modelStore.remove.call(owner,id),/kind/);
+  await assert.rejects(modelStore.remove.call(owner,id,'any'),/kind/);
+  assert.deepEqual(JSON.parse(await tool.execute({action:'remove',id,kind:'transfer'},exec)),{removed:id});
+  assert.deepEqual(await modelStore.remove.call(owner,id,'model'),{removed:id});
+  assert.deepEqual(calls,[[id,'transfer'],[id,'model']]); await close();
+});
+test('search accepts old arguments and validates new sort keys on both surfaces',async t=>{
+  const observed=[];
+  t.mock.method(globalThis,'fetch',async url=>{observed.push(new URL(url).searchParams.get('sort'));return Response.json([]);});
+  const {tool,exec,modelStore,close}=harness();
+  const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+  assert.deepEqual(JSON.parse(await tool.execute({action:'search'},exec)),[]);
+  assert.deepEqual(await modelStore.search.call(owner,'gguf'),[]);
+  for(const sort of ['likes','lastModified']) await tool.execute({action:'search',sort},exec);
+  assert.throws(()=>modelStore.search.call(owner,'gguf','bogus'),/Invalid search sort/);
+  await assert.rejects(tool.execute({action:'search',sort:'bogus'},exec),/Invalid search sort/);
+  assert.deepEqual(observed,['downloads','downloads','likes','lastModified']);
+  await close();
+});
+test('capacity falls back to nearest existing parent, and remains nullable on inspection failure',async t=>{
+  const home = path.join(os.tmpdir(),'model-store-host-fixture');
+  t.mock.method(os,'homedir',()=>home);
+  t.mock.method(Downloads.prototype,'list',async()=>[]);
+  const paths = [];
+  const probe = t.mock.method(fs,'statfs',async dir=>{
+    paths.push(dir);
+    if (dir!==home) throw Object.assign(Error('missing'),{code:'ENOENT'});
+    return {bavail:3n,bsize:4096n};
+  });
+  const {tool,exec,close}=harness();
+  assert.equal(JSON.parse(await tool.execute({action:'state'},exec)).diskFreeBytes,12288);
+  assert.deepEqual(paths,[path.join(home,'.dsh-model-store','models'),path.join(home,'.dsh-model-store'),home]);
+  probe.mock.mockImplementation(async()=>{throw Object.assign(Error('denied'),{code:'EACCES'});});
+  assert.equal(JSON.parse(await tool.execute({action:'state'},exec)).diskFreeBytes,null);
   await close();
 });
 test('catalog output is pinned and untrusted caller metadata cannot override it',async t=>{

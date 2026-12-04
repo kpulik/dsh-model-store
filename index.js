@@ -1,11 +1,13 @@
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as catalog from './catalog.js';
 import { Downloads } from './downloads.js';
 
 const service = 'modelStore', pkg = 'dsh-model-store';
-const fields = Object.freeze({ search: ['query'], details: ['repo','context'], state: [], start: ['repo','revision','name'], pause: ['id'], resume: ['id'] });
-const writes = new Set(['start','pause','resume']);
+const sorts = ['downloads','likes','lastModified'];
+const fields = Object.freeze({ search: ['query','sort'], details: ['repo','context'], state: [], start: ['repo','revision','name'], pause: ['id'], resume: ['id'], remove: ['id','kind'] });
+const writes = new Set(['start','pause','resume','remove']);
 const json = { mode: 'src-json' };
 const members = Object.entries(fields).map(([name, keys]) => ({ kind:'method', name, signature:`${name}(${keys.join(', ')})` }));
 const contribution = {
@@ -20,15 +22,35 @@ function machine() {
   const h = catalog.hardware();
   return {...h, label:`${h.cpu} · ${h.unified ? 'unified memory' : 'system RAM'}`};
 }
+// Probe existing parents only: showing capacity must never create the library.
+async function diskFree(root) {
+  for (let dir = root;; dir = path.dirname(dir)) {
+    try {
+      const {bavail,bsize} = await fs.statfs(dir,{bigint:true});
+      const bytes = Number(bavail * bsize);
+      return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || path.dirname(dir) === dir) return null;
+    }
+  }
+}
 function operations(root, downloads) {
   return {
-    search(query = '') { return catalog.search(query); },
+    search(query = '', sort = 'downloads') {
+      if (!sorts.includes(sort)) throw Error('Invalid search sort.');
+      return catalog.search(query, sort);
+    },
     async details(repo, context = 4096) {
       if (!Number.isSafeInteger(context) || context < 1 || context > 2**20) throw Error('Invalid context length.');
       const {repo:id,revision,files,config} = await catalog.details(repo), h = machine();
       return {repo:id,revision,files:files.map(f => ({...f,estimate:catalog.estimate(f,config,h,context)}))};
     },
-    async state() { return {jobs:await downloads.list(), root, hardware:machine()}; },
+    async state() { return {jobs:await downloads.list(), root, hardware:machine(), diskFreeBytes:await diskFree(root)}; },
+    async remove(id, kind) {
+      checkId(id);
+      if (kind !== 'model' && kind !== 'transfer') throw Error('Removal kind must be model or transfer.');
+      return downloads.remove(id, kind);
+    },
     async start(repo, revision, name) {
       if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || typeof name !== 'string' || name.length > 200) throw Error('Invalid artifact selection.');
       const current = await catalog.details(repo);
@@ -50,14 +72,14 @@ function operations(root, downloads) {
 function tool(ctx, ops) {
   const properties = Object.fromEntries(['query','repo','revision','name','id'].map(k => [k,{type:'string'}]));
   return {
-    name:'model_store', description:'Search public Hugging Face GGUFs, inspect files and memory estimates, inspect the library, or start/pause/resume a download. For start, pass repo, exact revision and name from details. Mutations require full access or one-time approval.',
-    parameters:{type:'object',properties:{action:{type:'string',enum:Object.keys(fields)},...properties,context:{type:'integer',minimum:1,maximum:2**20}},required:['action'],additionalProperties:false},
+    name:'model_store', description:'Search public Hugging Face GGUFs, inspect files and memory estimates, inspect the library, or start/pause/resume a download. For remove, supply the exact job ID and the reviewed kind: model permanently deletes a completed model; transfer discards an incomplete transfer. If its kind changed, inspect again. For start, pass repo, exact revision and name from details. Mutations require full access or one-time approval.',
+    parameters:{type:'object',properties:{action:{type:'string',enum:Object.keys(fields)},...properties,kind:{type:'string',enum:['model','transfer']},sort:{type:'string',enum:sorts},context:{type:'integer',minimum:1,maximum:2**20}},required:['action'],additionalProperties:false},
     output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
     async execute(args, exec) {
       const action = args?.action;
       if (typeof action !== 'string' || !Object.hasOwn(fields,action) || Object.keys(args).some(k => k !== 'action' && !fields[action].includes(k))) throw Error('Invalid model_store arguments.');
       for (const k of fields[action]) {
-        if (k === 'context' || (k === 'query' && args[k] === undefined)) continue;
+        if (k === 'context' || ((k === 'query' || k === 'sort') && args[k] === undefined)) continue;
         if (typeof args[k] !== 'string' || args[k].length > 200 || /[\x00-\x1f\x7f]/.test(args[k])) throw Error(`Invalid ${k}.`);
       }
       if (writes.has(action)) {
@@ -67,7 +89,8 @@ function tool(ctx, ops) {
           if (!['read-only','workspace-write'].includes(mode)) throw Error('Cannot resolve session permissions.');
           const approver = ctx.get('approval');
           if (!approver) throw Error('Library changes require approval.');
-          const reason = `Allow model_store ${action} outside the workspace for this call only? ${JSON.stringify(Object.fromEntries(fields[action].map(k => [k,args[k]])))}`;
+          const operation = action === 'remove' ? 'remove (permanently delete the managed files)' : action;
+          const reason = `Allow model_store ${operation} outside the workspace for this call only? ${JSON.stringify(Object.fromEntries(fields[action].map(k => [k,args[k]])))}`;
           const result = await approver.request({agent:exec.agent,toolName:'model_store',callId:exec.callId,reason,signal:exec.signal});
           if (result !== 'allowed-once') throw Error('Library change not approved.');
         }

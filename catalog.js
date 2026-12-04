@@ -23,9 +23,20 @@ async function json(path, limit = 4 * 1024 * 1024) {
   return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
 }
 
-export async function search(query = '') {
+export async function search(query = '', sort = 'downloads') {
+  if (!['downloads','likes','lastModified'].includes(sort)) throw new Error('Unknown search order.');
   if (typeof query !== 'string' || query.length > 200 || /[\x00-\x1f]/.test(query)) throw new Error('Invalid model search.');
-  const params = new URLSearchParams({filter:'gguf', sort:'downloads', direction:'-1', limit:'30', search:query.trim()});
+  const term = query.trim();
+  if (/^https?:\/\//i.test(term)) {
+    // Treat a model-card URL as a selector, never a fetch destination. Refuse file,
+    // revision and query URLs rather than silently resolving them to another artifact.
+    const match = /^https:\/\/huggingface\.co\/([^/?#]+\/[^/?#]+)\/?$/i.exec(term);
+    if (!validRepo(match?.[1])) throw new Error('Paste a Hugging Face model page URL, such as https://huggingface.co/owner/model.');
+    const exact = await json(`/api/models/${match[1]}`);
+    if (!validRepo(exact?.id) || exact.id.toLowerCase() !== match[1].toLowerCase() || exact.private || exact.gated || exact.disabled || !exact.tags?.includes('gguf')) return [];
+    return [{id:exact.id, downloads:positive(exact.downloads) ? exact.downloads : 0}];
+  }
+  const params = new URLSearchParams({filter:'gguf', sort, direction:'-1', limit:'30', search:term});
   const rows = await json(`/api/models?${params}`);
   if (!Array.isArray(rows)) throw new Error('Invalid Hugging Face search result.');
   return rows.slice(0, 30).filter(r => validRepo(r?.id) && !r.private && !r.gated && !r.disabled).map(r => ({id:r.id, downloads:positive(r.downloads) ? r.downloads : 0}));

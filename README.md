@@ -12,12 +12,23 @@ Install the DSH plugin from https://github.com/kpulik/dsh-model-store.git
 
 Or clone the repository and use **Plugins > Add plugin** with the absolute path to the checkout. Local directory installs link the checkout, so keep it in place. Like other DSH plugins, the store runs on the Host and is enabled across the profile. Only install plugins from sources you trust.
 
+To upgrade, finish or pause any active transfers, then ask Harness to remove the `dsh-model-store` **plugin bundle** and install it again from the same URL. The model library is separate from the plugin package and stays on disk.
+
 ## Find and download a model
 
-1. Open **Model store** in the sidebar. Search by a model or publisher name.
+1. Open **Model store** in the sidebar. Search by model or publisher, or paste a Hugging Face model page URL. Order search results by downloads, likes or latest update.
 2. Select a repository. Compare file sizes and estimated runtime memory at your intended context length. A smaller download is not necessarily a better model or a guarantee it will run.
 3. Choose a file and confirm the download. Pause and resume from the store. A completed entry shows the local file path.
 4. Open that GGUF in your preferred inference runtime. Downloading it does **not** launch a server, change your provider, or make it the active chat model in Harness.
+
+## Manage the local library
+
+- **Keep a transfer for later:** pause it. Resume uses the existing partial file if the Hub supports a range request. An interrupted transfer never counts as an installed model.
+- **Abandon a transfer:** discard it instead. Review the selected file and confirm to stop the transfer and remove its saved partial bytes.
+- **Reclaim space:** in the library, choose a downloaded model and confirm deletion. This permanently removes that local copy, not the Hugging Face repository, a different variant or files managed by another application. Download it again if you change your mind.
+- **Use a file elsewhere:** copy its path into your inference runtime. The path is on the Harness host, not necessarily the device showing this page.
+
+**Upgrading from 0.1:** completed models stay in the library. Some older partial downloads have no file-identity record. If the store refuses to resume or discard one, move the indicated partial file aside yourself and retry. The store will not guess whether it owns a replacement file.
 
 ## What to expect
 

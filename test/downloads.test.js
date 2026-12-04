@@ -99,6 +99,75 @@ test('pause and close abort active transfers; resume only on explicit start', as
   assert.equal((await a.list())[0].status, 'paused'); await assert.rejects(a.start(src), /closed/)
 })
 
+test('removes verified library entry after restart, preserving unrelated files', async t => {
+  const { root, open } = await setup(t)
+  const a = open(hub(() => new Response(body))); await a.start(src)
+  const j = await wait(a, j => j.status === 'completed'); await a.close()
+  const keep = path.join(root, j.id, 'notes.txt'); await fs.writeFile(keep, 'keep')
+  const b = open(() => assert.fail('removal needs no network'))
+  assert.equal(j.removePath, j.path)
+  await assert.rejects(b.remove(j.id, 'transfer'), /confirmation is stale/)
+  await assert.rejects(b.remove(j.id), /Expected removal kind/)
+  assert.deepEqual(await fs.readFile(j.path), body)
+  assert.deepEqual(await b.remove(j.id, 'model'), {id:j.id, removed:true})
+  assert.deepEqual(await b.list(), []); assert.deepEqual(await open().list(), [])
+  await assert.rejects(fs.stat(j.path), {code:'ENOENT'}); assert.equal(await fs.readFile(keep,'utf8'),'keep')
+  await assert.rejects(b.remove('../notes.txt','model'), /Unknown/)
+})
+
+test('discards a running transfer, closes its writer, prevents concurrent restart', async t => {
+  const { open } = await setup(t)
+  const a = open(hub(({signal}) => new Response(new ReadableStream({
+    start(c) { c.enqueue(body.subarray(0, 4)); signal.addEventListener('abort', () => c.error(Error('abort'))) }
+  }))))
+  await a.start(src); const j = await wait(a, j => j.received === 4)
+  await assert.rejects(a.remove(j.id, 'model'), /confirmation is stale/)
+  const removing = a.remove(j.id, 'transfer')
+  await assert.rejects(a.start(src), /Removal in progress/)
+  assert.deepEqual(await removing, {id:j.id, removed:true}); assert.deepEqual(await a.list(), [])
+  await assert.rejects(fs.stat(j.removePath), {code:'ENOENT'})
+})
+
+test('legacy partial without ownership marker stays untouched; retry works after moving it aside', async t => {
+  const { root, open } = await setup(t)
+  const a = open(hub(() => new Response(body.subarray(0,4)))); await a.start(src)
+  const j = await wait(a, j => j.status === 'error'); await a.close()
+  const dir = path.join(root, j.id), meta = path.join(dir, 'source.json')
+  await fs.writeFile(meta, JSON.stringify({...src, verified:null}))
+  const b = open(hub(() => new Response(body))); await b.start(src)
+  assert.match((await wait(b,j => j.status === 'error')).error,/legacy partial/)
+  await assert.rejects(b.remove(j.id, 'transfer'),/unmanaged/)
+  const aside = path.join(dir, 'keep.part'); await fs.rename(j.removePath, aside)
+  await b.start(src); await wait(b,j => j.status === 'completed')
+  assert.deepEqual(await fs.readFile(aside),body.subarray(0,4))
+})
+
+test('refuses externally hard-linked files and preserves their contents', async t => {
+  const { root, open } = await setup(t)
+  const a = open(hub(() => new Response(body))); await a.start(src)
+  const j = await wait(a, j => j.status === 'completed')
+  await fs.link(j.path, path.join(root, 'extra-link'))
+  await assert.rejects(a.remove(j.id, 'model'), /multiply linked/)
+  assert.deepEqual(await fs.readFile(j.path), body)
+})
+
+for (const target of ['final', 'partial', 'receipt', 'linked-directory']) test(`removal refuses replaced ${target}`, async t => {
+  const { root, open } = await setup(t)
+  const a = open(hub(() => new Response(target === 'partial' ? body.subarray(0, 4) : body)))
+  await a.start(src); const j = await wait(a, j => j.status !== 'downloading')
+  const dir = path.join(root, j.id)
+  if (target === 'linked-directory') {
+    const moved = path.join(root, 'outside'); await fs.rename(dir, moved); await fs.symlink(moved, dir, 'dir')
+    await assert.rejects(a.remove(j.id, 'model'), /unsafe/); assert.deepEqual(await fs.readFile(j.path), body)
+  } else {
+    const file = target === 'receipt' ? path.join(dir, 'source.json') : j.removePath
+    const tmp = path.join(dir, 'replacement'); await fs.writeFile(tmp, Buffer.alloc(j.received, 42)); await fs.rename(tmp, file)
+    await assert.rejects(a.remove(j.id, target === 'partial' ? 'transfer' : 'model'), /replaced or unmanaged/)
+    assert.deepEqual(await fs.readFile(file),Buffer.alloc(j.received,42))
+    if (target === 'receipt') assert.deepEqual(await fs.readFile(j.path),body)
+  }
+})
+
 test('rejects bad metadata, malformed identity and unsafe paths', async t => {
   const { open } = await setup(t)
   const a = open(url => { assert.ok(url.includes('paths-info')); return info({...src, sha256: '0'.repeat(64)}) })
