@@ -137,6 +137,13 @@ test('pause and close abort active transfers; resume only on explicit start', as
   assert.equal((await a.list())[0].status, 'paused'); await assert.rejects(a.start(src), /closed/)
 })
 
+test('catalog nested Looped model selection resumes by full path and leases a fixed local filename',async t=>{
+  const {details}=await import('../catalog.js'),{root,open}=await setup(t),name='gguf/LFM3-1.7B-loop-8-11-Q8_0.gguf',d={...src,repo:'vaultpls/LFM3-1.7B-Looped',name};
+  const sibling=rfilename=>({rfilename,size:d.size,lfs:{size:d.size,sha256:d.sha256}});t.mock.method(globalThis,'fetch',async()=>Response.json({id:d.repo,sha:d.revision,siblings:[sibling(name),sibling('gguf/LFM3-1.7B-DSpark-loop-taps-Q8_0.gguf')]}));const catalog=await details(d.repo);assert.deepEqual(catalog.files.map(f=>f.name),[name]);const pick={repo:catalog.repo,revision:catalog.revision,...catalog.files[0],transport:'https'};
+  const a=open(hub(()=>new Response(body.subarray(0,6)),d));const first=await a.start(pick);await wait(a,j=>j.status==='error');await a.close();const b=open(hub(({headers})=>{assert.equal(headers.range,'bytes=6-');return new Response(body.subarray(6),{status:206,headers:{'content-range':`bytes 6-${body.length-1}/${body.length}`}});},d));const same=await b.start(pick);assert.equal(same.id,first.id);await wait(b,j=>j.status==='completed');await b.close();
+  const c=open(()=>assert.fail('no network after reopen')),stored=(await c.list())[0];assert.equal(stored.name,name);assert.equal(stored.path,path.join(root,stored.id,'model.gguf'));const lease=await c.verifiedArtifact(stored.id);try{assert.equal(lease.name,name);assert.deepEqual(await fs.readFile(lease.path),body);}finally{await lease.close();}await c.remove(stored.id,'model');assert.deepEqual(await c.list(),[]);
+});
+
 test('removes verified library entry after restart, preserving unrelated files', async t => {
   const { root, open } = await setup(t)
   const a = open(hub(() => new Response(body))); await a.start(src)

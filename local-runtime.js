@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {applyReasoningMode} from './reasoning-mode.js';
 import {validateRunSettings} from './run-settings.js';
 import {workerPath,tensorBackend} from './tensor-runtime.js';
 import {spawn} from 'node:child_process';
@@ -23,7 +24,7 @@ function auth(req, key) {
   const got=Buffer.from(req.headers.authorization || ''), want=Buffer.from(`Bearer ${key}`);
   return got.length === want.length && timingSafeEqual(got,want);
 }
-function chat(body, id, settings, imageInput) {
+export function backendChatRequest(body, id, settings, imageInput) {
   if (body?.model !== id || !Array.isArray(body.messages) || !body.messages.length || body.messages.length>4096) throw Error();
   let images=0;const messages=body.messages.map(m=>{
     if(!['system','developer','user','assistant'].includes(m?.role)) throw Error();
@@ -34,7 +35,7 @@ function chat(body, id, settings, imageInput) {
     if(typeof content!=='string') throw Error(); return {role:m.role==='developer'?'system':m.role,content};
   });
   if(body.tools?.length || body.tool_choice && body.tool_choice!=='none') throw Error();
-  const out={model:id,messages,stream:body.stream===true,temperature:settings.temperature,top_k:settings.topK,top_p:settings.topP,max_tokens:settings.maxTokens};
+  const out={model:id,messages:applyReasoningMode(messages,settings.reasoningMode),stream:body.stream===true,temperature:settings.temperature,top_k:settings.topK,top_p:settings.topP,max_tokens:settings.maxTokens};
   if(out.stream && body.stream_options?.include_usage===true) out.stream_options={include_usage:true};
   for(const k of ['seed','frequency_penalty','presence_penalty']) if(Number.isFinite(body[k])) out[k]=body[k];
   if(typeof body.stop==='string'&&body.stop.length<=1024)out.stop=body.stop;
@@ -48,7 +49,7 @@ async function serve(s,req,res) {
   if(s.status!=='running')return reply(res,503,'Model is not ready');
   if(req.method==='GET'&&req.url==='/v1/models'){res.setHeader('content-type','application/json');return res.end(JSON.stringify({object:'list',data:[{id:s.id,object:'model'}]}));}
   if(req.method!=='POST'||req.url!=='/v1/chat/completions')return reply(res,404,'Unknown route');
-  let body;try{let n=0;const chunks=[];for await(const chunk of req){n+=chunk.length;if(n>cap) return reply(res,413,'Request too large');chunks.push(chunk);}body=JSON.stringify(chat(JSON.parse(Buffer.concat(chunks).toString()),s.id,s.settings,s.imageInput));}catch{return reply(res,400,'Unsupported chat content for this model');}
+  let body;try{let n=0;const chunks=[];for await(const chunk of req){n+=chunk.length;if(n>cap) return reply(res,413,'Request too large');chunks.push(chunk);}body=JSON.stringify(backendChatRequest(JSON.parse(Buffer.concat(chunks).toString()),s.id,s.settings,s.imageInput));}catch{return reply(res,400,'Unsupported chat content for this model');}
   if(s.status!=='running')return reply(res,503,'Model stopped');
   const proxy=http.request({socketPath:s.socket,path:'/v1/chat/completions',method:'POST',agent:false,headers:{authorization:`Bearer ${s.backendKey}`,'content-type':'application/json','content-length':Buffer.byteLength(body)}},up=>{
     res.writeHead(up.statusCode,{'content-type':up.headers['content-type']||'application/json','cache-control':'no-store'});
@@ -113,9 +114,9 @@ export class LocalRuntime {
   #emit(){try{Promise.resolve(this.#onChange?.(this.status())).catch(()=>{});}catch{/* A registry observer cannot own the process. */}}
   status(){const s=this.#s;return s?{status:s.status,id:s.id,name:s.lease.name,repo:s.lease.repo,...s.status==='running'&&{settings:s.settings,format:s.format,...s.imageInput&&{imageInput:true}}}:{status:'stopped'};}
   connection(id){const s=this.#s;if(!s||s.id!==id||s.status!=='running'||!s.child||s.child.exitCode!==null||s.child.signalCode!==null)throw Error('This local model is not loaded.');return {baseURL:s.url,model:s.id,apiKey:s.key};}
-  async start(lease,settings={}){
+  async start(lease,settings={},job=lease){
     if(!lease || typeof lease.close!=='function')throw Error('Expected a verified model lease.');
-    const format=lease.format??'gguf'; try{settings=validateRunSettings(format,settings);}catch(e){await lease.close();throw e;}
+    const format=lease.format??'gguf'; try{settings=validateRunSettings(format,settings,job);}catch(e){await lease.close();throw e;}
     if(!modelId.test(lease.id)||(format==='gguf'?(!Number.isInteger(lease.fd)||lease.fd<0):!(typeof lease.path==='string'&&lease.path.startsWith('/')))){await lease.close();throw Error('Expected a verified model descriptor.');}
     if(this.#closed || this.#s){const old=this.#s;await lease.close();if(!this.#closed&&this.#s===old&&old?.id===lease.id&&old.format===format&&JSON.stringify(settings)===JSON.stringify(old.settings)&&['starting','running'].includes(old.status)){await old.start;return this.connection(lease.id);}throw Error(this.#closed?'Local runtime is closed.':'Stop the current local model before loading another.');}
     const s={id:lease.id,lease,settings,format,status:'starting',key:randomBytes(32).toString('hex'),backendKey:randomBytes(32).toString('hex')};this.#s=s;

@@ -47,6 +47,9 @@ for(const safe of [true,false])test(`index requires exact weight filenames (safe
  const {open}=await setup(t),weights=['model-00001-of-00002.safetensors','model-00002-of-00002.safetensors'];const data={'config.json':'{}','tokenizer.model':'123',[weights[0]]:'00',[weights[1]]:'11','model.safetensors.index.json':JSON.stringify({weight_map:{x:weights[0],y:safe?weights[1]:'../../private'}})};const m=fixture(data),s=open(hub(m,data));await s.start(m);const j=await settled(s);assert.equal(j.status,safe?'completed':'error',j.error);if(!safe)await assert.rejects(s.verifiedArtifact(j.id));
 });
 
+for(const format of ['mlx','safetensors'])test('verified tensor config provides text model limits on download and legacy reopen: '+format,async t=>{
+ const {open}=await setup(t),data={...defaultData,'config.json':JSON.stringify({text_config:{model_type:'llama',num_hidden_layers:8,num_attention_heads:4,num_key_value_heads:2,hidden_size:512,max_position_embeddings:1024},max_position_embeddings:4096})},m={...fixture(data),format},s=open(hub(m,data));await s.start(m);const first=await settled(s);await s.close();const reopened=(await open().list())[0];for(const row of [first,reopened]){assert.equal(row.runConfig.max_position_embeddings,1024);assert.equal(row.runConfig.num_hidden_layers,8);assert.equal(row.cacheConfig.num_key_value_heads,2);}
+});
 for(const [c,expected] of [[{model_type:'whisper'},['transcribe']],[{model_type:'llava',vision_config:{model_type:'clip_vision_model'},text_config:{model_type:'llama'}},['chat','vision']],[{model_type:'diffusion'},[]]])test('pinned snapshot actions for '+c.model_type,async t=>{
  const {open}=await setup(t),data={...defaultData,'config.json':JSON.stringify(c)},m={...fixture(data),format:'safetensors'},s=open(hub(m,data));await s.start(m);assert.deepEqual((await settled(s)).operations,expected);await s.close();assert.deepEqual((await open().list())[0].operations,expected);
 });

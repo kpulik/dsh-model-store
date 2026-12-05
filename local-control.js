@@ -29,7 +29,7 @@ export class LocalControl {
         if(format&&(j.format??'gguf')!==format)throw Error(`This operation requires a ${format} model.`);
         const action=!operation?'chat':format==='gguf'?'embed':'transcribe';if(j.operations&&!j.operations.includes(action))throw Error(`This model does not have a compatible ${action} runtime.`);
         const level=await this.memoryLevel();signal.throwIfAborted();
-        await this.preflight({format:j.format??'gguf',size:j.size,cacheConfig:j.cacheConfig,settings,mode,level},signal);signal.throwIfAborted();
+        await this.preflight({format:j.format??'gguf',size:j.size,cacheConfig:j.cacheConfig,job:operation?undefined:j,settings,mode,level},signal);signal.throwIfAborted();
         dispose=this.monitor(error=>{
           if(this.pending!==p&&this.watch!==dispose)return;
           if(this.runtime.status().status==='stopped'&&this.pending!==p){dispose();this.watch=null;return;}
@@ -39,7 +39,7 @@ export class LocalControl {
         const lease=await this.downloads.verifiedArtifact(id,signal);
         if(signal.aborted){await lease.close();signal.throwIfAborted();}
         if(operation){p.phase='processing';const value=await operation(lease,signal);signal.throwIfAborted();return value;}
-        p.phase='starting';await this.runtime.start(lease,settings);signal.throwIfAborted();
+        p.phase='starting';await this.runtime.start(lease,settings,j);signal.throwIfAborted();
         retained=true;this.watch=dispose;
       }catch(e){if(signal.aborted)signal.throwIfAborted();throw e;}
       finally{if(!retained)dispose?.();if(this.pending===p)this.pending=null;}

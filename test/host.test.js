@@ -17,7 +17,7 @@ const revision = 'a'.repeat(40), id = '1'.repeat(64);
 test('publishes matching methods; RPC rejects nonowners and missing scope', async () => {
   const {modelStore:s,d,close} = harness();
   assert.equal(s.typertRemote.service,s);
-  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','cancel','pause','resume','remove','fileEstimate','transfers','updateStatus','applyStoreUpdate','setDownloadLocation','setMemoryProtection','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']);
+  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','cancel','pause','resume','remove','fileEstimate','localEstimate','transfers','updateStatus','applyStoreUpdate','setDownloadLocation','setMemoryProtection','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']);
   for(const desc of d.invocations) {
     assert.equal(typeof s[desc.method],'function');
     for (const principal of [undefined,{kind:'guest'}]) {
@@ -159,6 +159,10 @@ test('transfers is a small owner RPC that excludes completed files and internal 
  const result={id,name:'fixture',repo:'a/b',received:16,size:40,status:'downloading',error:null,activeTransport:'xet'};
  t.mock.method(ModelLibrary.prototype,'list',async()=>[{...result,path:'/private',removePath:'/partial',revision,sha256:id},{...result,status:'completed'}]);
  const {tool,exec,modelStore,close}=harness();t.after(close);const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};assert.deepEqual(await modelStore.transfers.call(owner),[result]);await assert.rejects(tool.execute({action:'transfers'},exec),/Invalid/);
+});
+test('owner local estimate and settings use the selected completed model, never caller metadata',async t=>{
+ const tmp=await fs.realpath(os.tmpdir()),home=await fs.mkdtemp(path.join(tmp,'dsh-bounds-rpc-'));t.after(async()=>{assert.equal(path.dirname(home),tmp);assert.ok(path.basename(home).startsWith('dsh-bounds-rpc-'));await fs.rm(home,{recursive:true});});t.mock.method(os,'homedir',()=>home);const j={id,repo:'Qwen/Qwen3-4B',format:'gguf',size:2**30,status:'completed',runConfig:{max_position_embeddings:16384,num_hidden_layers:12},cacheConfig:{model_type:'qwen3',num_hidden_layers:12,hidden_size:1024,num_attention_heads:8,num_key_value_heads:4}};t.mock.method(ModelLibrary.prototype,'list',async()=>[j]);const {modelStore:s,close}=harness();t.after(close);const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+ const call=(name,...args)=>s[name].call(owner,...args);assert.equal((await call('state')).settingsFieldsById[id][0].max,16384);const low=(await call('localEstimate',id,4096)).estimate,high=(await call('localEstimate',id,8192)).estimate;assert.equal(high.breakdown.contextAllowance,2*low.breakdown.contextAllowance);await assert.rejects(call('localEstimate',id,16385),/outside/);await assert.rejects(call('saveSettings',id,{gpuLayers:13}),/GPU/);await call('saveSettings',id,{reasoningMode:'think',contextLength:16384});assert.equal((await call('state')).settingsById[id].reasoningMode,'think');await assert.rejects(call('openTemporary',id,{contextLength:17000}),/context/i);
 });
 test('owner memory policy persists across service instances, invalid and tool requests cannot relax it',async t=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'dsh-guard-rpc-'));

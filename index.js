@@ -20,7 +20,7 @@ import { LOCAL_PROVIDER, registerLocalProvider, temporaryCompletion } from './lo
 const service = 'modelStore', pkg = 'dsh-model-store';
 const sorts = ['downloads','likes','lastModified','trending'];
 const fields = Object.freeze({ search: ['query','sort','filters'], details: ['repo','context'], card: ['repo','revision'], state: [], start: ['repo','revision','name','transport'], cancel:['id'], pause: ['id'], resume: ['id'], remove: ['id','kind'] });
-const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
+const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], localEstimate:['id','context'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
 const writes = new Set(['start','cancel','pause','resume','remove']);
 const json = { mode: 'src-json' };
 const members = Object.entries(rpcFields).map(([name, keys]) => ({ kind:'method', name, signature:`${name}(${keys.join(', ')})` }));
@@ -51,8 +51,8 @@ async function diskFree(root) {
 function operations(root, downloads, local, settings, temporary, protection) {
   const memoryState=level=>({enabled:true,monitor:true,level});
   const formats=['gguf','mlx','safetensors'];
-  async function formatFor(id){checkId(id);const j=(await downloads.list()).find(j=>j.id===id && j.status==='completed');if(!j)throw Error('Unknown or incomplete local model.');return j.format??'gguf';}
-  async function effective(id,override){const format=await formatFor(id);return validateRunSettings(format,override??await settings.get(id,format)??{});}
+  async function jobFor(id){checkId(id);const j=(await downloads.list()).find(j=>j.id===id && j.status==='completed');if(!j)throw Error('Unknown or incomplete local model.');return j;}
+  async function effective(id,override){const j=await jobFor(id),format=j.format??'gguf';return validateRunSettings(format,override??await settings.get(id,format,j)??{},j);}
 
   return {
     search(query = '', sort = 'downloads',filters) {
@@ -62,25 +62,26 @@ function operations(root, downloads, local, settings, temporary, protection) {
     card(repo, revision) { return browser.card(repo, revision); },
     async details(repo, context = 4096) {
       if (!Number.isSafeInteger(context) || context < 1 || context > 2**20) throw Error('Invalid context length.');
-      const {repo:id,revision,files,sharded = [],snapshots=[],formats=[],capabilities=[],config} = await catalog.details(repo), h = machine();
+      const {repo:id,revision,files,sharded = [],snapshots=[],formats=[],capabilities=[],config,contextLength} = await catalog.details(repo), h = machine();
       const withEstimate = f => ({...f,estimate:catalog.estimate(f,config,h,context)});
-      return {repo:id,revision,formats,capabilities,snapshots:snapshots.map(({files,...s})=>withEstimate(s)),files:files.map(withEstimate),sharded:sharded.map(withEstimate)};
+      return {repo:id,revision,formats,capabilities,...(contextLength&&{contextLength}),snapshots:snapshots.map(({files,...s})=>withEstimate(s)),files:files.map(withEstimate),sharded:sharded.map(withEstimate)};
     },
     async fileEstimate(repo,revision,name,context){
       if(!Number.isSafeInteger(context)||context<1||context>2**20||typeof revision!=='string'||!/^[a-f0-9]{40}$/.test(revision))throw Error('Invalid context or revision.');
       const d=await catalog.details(repo,revision), f=d.files.find(f=>f.name===name);if(!f)throw Error('Unknown standalone GGUF file.');
-      return {estimate:await catalog.estimateGGUF(d,f,machine(),context)};
+      const estimate=await catalog.estimateGGUF(d,f,machine(),context);return {estimate,...(estimate.modelContextLimit&&{contextLength:estimate.modelContextLimit})};
     },
+    async localEstimate(id,context){const j=await jobFor(id),format=j.format??'gguf',range=runSettingsFields(format,j)[0];if(!Number.isSafeInteger(context)||context<range.min||context>range.max)throw Error('Context outside local model range.');return {estimate:catalog.estimate({size:j.size,format},j.cacheConfig??j.runConfig,machine(),context)};},
     async transfers(){return (await downloads.list()).filter(j=>j.status!=='completed').map(({id,name,repo,received,size,status,error,activeTransport})=>({id,name,repo,received,size,status,error,activeTransport}));},
     async state() {
-      const jobs=await downloads.list(), settingsById={};
+      const jobs=await downloads.list(), settingsById={},settingsFieldsById={};
       for (const j of jobs) {
         if (j.status!=='completed') continue;
         // A damaged preference must not hide the rest of the library. The user can reset it.
-        const saved=await settings.get(j.id,j.format??'gguf').catch(()=>undefined);
+        try{settingsFieldsById[j.id]=runSettingsFields(j.format??'gguf',j);}catch{settingsFieldsById[j.id]=[];continue;}const saved=await settings.get(j.id,j.format??'gguf',j).catch(()=>undefined);
         if (saved) settingsById[j.id]=saved;
       }
-      const storageLocation=await downloads.location();return {jobs,storageLocation,downloadTransport:{xet:(await xetStatus()).available},settingsById,settingsFields:Object.fromEntries(formats.map(f=>[f,runSettingsFields(f)])),
+      const storageLocation=await downloads.location();return {jobs,storageLocation,downloadTransport:{xet:(await xetStatus()).available},settingsById,settingsFieldsById,settingsFields:Object.fromEntries(formats.map(f=>[f,runSettingsFields(f)])),
         memoryProtection:memoryState(await protection.get()),backends:{...await backendAvailability(),embedding:await embeddingBackend()},local:local.state(),root:storageLocation.root,hardware:machine(),diskFreeBytes:storageLocation.locations.some(r=>r.root===storageLocation.root&&r.available)?await diskFree(storageLocation.root):null};
     },
     async remove(id, kind) {
@@ -90,7 +91,7 @@ function operations(root, downloads, local, settings, temporary, protection) {
     },
     async start(repo, revision, name, transport='auto') {
       if(!['auto','https','xet'].includes(transport))throw Error('Invalid download transport.');
-      if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || typeof name !== 'string' || name.length > 200) throw Error('Invalid artifact selection.');
+      if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || typeof name !== 'string' || name.length > 512) throw Error('Invalid artifact selection.');
       const current = await catalog.details(repo);
       if (current.revision !== revision) throw Error('Repository changed. Inspect the new revision before downloading.');
       const file = [...current.files,...(current.snapshots??[])].find(f => f.name === name);
@@ -100,7 +101,7 @@ function operations(root, downloads, local, settings, temporary, protection) {
     async openLocal(id,override) {return local.open(id,await effective(id,override));},
     setDownloadLocation(directory){return downloads.select(directory);},
     async setMemoryProtection(level){return memoryState(await protection.set(level));},
-    async saveSettings(id,values){return settings.save(id,await formatFor(id),values);},
+    async saveSettings(id,values){const j=await jobFor(id);return settings.save(id,j.format??'gguf',values,j);},
     async resetSettings(id){checkId(id);await settings.reset(id);return {};},
     async checkBackends(){return {...await backendAvailability({probe:true}),embedding:await embeddingBackend()};},
     async embedLocal(id,text){checkId(id);embeddingInput(text);return local.run(id,{contextLength:2048},(lease,signal)=>embedGGUF(lease,text,signal),'gguf','embedding');},
@@ -130,7 +131,7 @@ function tool(ctx, ops) {
       if (typeof action !== 'string' || !Object.hasOwn(fields,action) || Object.keys(args).some(k => k !== 'action' && !fields[action].includes(k))) throw Error('Invalid model_store arguments.');
       for (const k of fields[action]) {
         if ((k==='transport' && args[k]===undefined) || k === 'context' || k==='filters' || ((k === 'query' || k === 'sort') && args[k] === undefined)) continue;
-        if (typeof args[k] !== 'string' || args[k].length > 200 || /[\x00-\x1f\x7f]/.test(args[k])) throw Error(`Invalid ${k}.`);
+        if (typeof args[k] !== 'string' || args[k].length > (k==='name'?512:200) || /[\x00-\x1f\x7f]/.test(args[k])) throw Error(`Invalid ${k}.`);
       }
       if (writes.has(action)) {
         if (!exec.agent?.session) throw Error('Library changes require a calling session.');

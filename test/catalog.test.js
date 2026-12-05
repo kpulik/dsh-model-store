@@ -9,8 +9,8 @@ const machine = {totalBytes:16*2**30,unified:true};
 function mock(t, fn) { t.mock.method(globalThis,'fetch',async (url,o) => { assert.equal(o.redirect,'error'); assert.equal(new URL(url).origin,'https://huggingface.co'); return fn(new URL(url)); }); }
 
 test('details pins files, rejects helpers, shards, unsafe names and inconsistent hashes/sizes',async t => {
-  mock(t,u => { assert.equal(u.pathname,'/api/models/'+repo); assert.equal(u.searchParams.get('blobs'),'true'); return Response.json({id:repo,sha:revision,config,siblings:[...['m-q4.gguf','../m.gguf','m-00001-of-00002.gguf','mmproj-F16.gguf','adapter.gguf','m-MTP-f16.gguf','vocab.gguf','m.imatrix.gguf','nul.gguf','test.bin','sub/m.gguf'].map(x => sibling(x)),{...sibling('bad.gguf'),size:999},{...sibling('bad2.gguf'),lfs:{size:234,sha256:'abc'}}]}); });
-  assert.deepEqual(await details(repo),{repo,revision,files:[{name:'m-q4.gguf',size:234,sha256}],sharded:[],config,formats:['gguf'],capabilities:[],snapshots:[]});
+  mock(t,u => { assert.equal(u.pathname,'/api/models/'+repo); assert.equal(u.searchParams.get('blobs'),'true'); return Response.json({id:repo,sha:revision,config,siblings:[...['m-q4.gguf','../m.gguf','m-00001-of-00002.gguf','mmproj-F16.gguf','adapter.gguf','m-MTP-f16.gguf','vocab.gguf','m.imatrix.gguf','nul.gguf','test.bin','sub/m.gguf','sub/DSpark-loop-taps.gguf','gguf/../s.gguf','DSpark/foo.gguf','gguf//s.gguf','gguf/%2f.gguf','nul/a.gguf'].map(x => sibling(x)),{...sibling('bad.gguf'),size:999},{...sibling('bad2.gguf'),lfs:{size:234,sha256:'abc'}}]}); });
+  assert.deepEqual(await details(repo),{repo,revision,files:[{name:'m-q4.gguf',size:234,sha256},{name:'sub/m.gguf',size:234,sha256}],sharded:[],config,formats:['gguf'],capabilities:[],snapshots:[]});
 });
 test('complete contiguous shard sets only are read-only, safely summed by folder and prefix', async t => {
   const part = (p,i,total=2,size=10) => sibling(`${p}-${String(i).padStart(5,'0')}-of-${String(total).padStart(5,'0')}.gguf`,size);

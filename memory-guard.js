@@ -70,11 +70,11 @@ function cost(format,size,cfg,cacheConfig){
   return {contextBasis:architecture?'architecture':'provisional',contextBytes,bytes:Math.ceil(size*weightFactor+base+contextBytes+(tensor?0:Math.max(1,cfg.threads||4)*3*MiB))};
 }
 export function createMemoryGuard({sample=measure,space=()=>statfs(os.tmpdir(),{bigint:true}),schedule=(f,n)=>setInterval(f,n),cancel=clearInterval}={}){
-  async function preflightMemory({format,size,settings,cacheConfig,mode='chat',level='balanced'},signal){
+  async function preflightMemory({format,size,settings,cacheConfig,job,mode='chat',level='balanced'},signal){
     checked(level);
     if(mode!=='chat' && !(mode==='embedding'&&format==='gguf'))throw Error('Unsupported memory guard mode');
     if(!positive(size))throw Error('Memory protection requires a known verified model size');
-    const cfg=validateRunSettings(format,settings),{contextBasis,contextBytes,bytes}=cost(format,size,cfg,cacheConfig),requiredBytes=Math.ceil(bytes*(mode==='embedding'?1.25:1));
+    const cfg=validateRunSettings(format,settings,job),{contextBasis,contextBytes,bytes}=cost(format,size,cfg,cacheConfig),requiredBytes=Math.ceil(bytes*(mode==='embedding'?1.25:1));
     const basis=contextBasis==='architecture'?'modeled context cache':'provisional size-based context allowance; cache layout not modeled';
     signal?.throwIfAborted();let s;try{s=validSample(await sample(signal));}catch{signal?.throwIfAborted();throw Error('Memory guard could not measure current host memory; model not loaded');}signal?.throwIfAborted();
     const reserveBytes=level==='advisory'?0:reserve(s.total,level);

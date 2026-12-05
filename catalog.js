@@ -1,14 +1,17 @@
 import {generationOnly} from './format-catalog.js';
 import os from 'node:os';
 import {estimateHybridCache} from './kv-estimate.js';
-import {ggufCacheConfig} from './gguf-cache-config.js';
+import {ggufArtifactConfig} from './gguf-cache-config.js';
 import {discovery, snapshotPlan, contextLength} from './format-catalog.js';
 
 const hub = 'https://huggingface.co';
 const GiB = 2 ** 30;
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const validRepo = id => typeof id === 'string' && /^[\w][\w.-]{0,95}\/[\w][\w.-]{0,95}$/.test(id) && !id.includes('..') && !id.endsWith('.');
-const safeFile = name => typeof name === 'string' && /^[a-z0-9][a-z0-9_.-]{0,190}\.gguf$/i.test(name) && !name.includes('..') && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(name) && !/(?:mmproj|projector|imatrix|adapter|(?:^|[-_.])(?:lora|mtp|drafter|vocab|clip|engram|be)(?:[-_.]|$)|\d+-of-\d+)/i.test(name);
+const safeBasename = name => /^[a-z0-9][a-z0-9_.-]{0,190}\.gguf$/i.test(name) && !name.includes('..') && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(name) && !/(?:mmproj|projector|imatrix|adapter|(?:^|[-_.])(?:lora|mtp|drafter|dspark|vocab|clip|engram|be)(?:[-_.]|$)|\d+-of-\d+)/i.test(name);
+// Hub-relative only. The download manager hashes the complete name into its ID;
+// no remote component becomes a writable local directory or filename.
+const safeFile = name => {if(typeof name!=='string'||name.length>512)return false;const parts=name.split('/'),base=parts.pop();return parts.length<=8&&parts.every(p=>p.length<=100&&!p.endsWith('.')&&safeBasename(p+'.gguf'))&&safeBasename(base);};
 
 const trustedLfs = f => positive(f?.size) && f.size === f.lfs?.size && typeof f.lfs?.sha256 === 'string' && /^[a-f0-9]{64}$/.test(f.lfs.sha256);
 function groupShards(siblings) {
@@ -54,7 +57,7 @@ function ggufHints(g) {
   if (positive(g?.context_length) && g.context_length <= dimensions.max_position_embeddings) c.max_position_embeddings = g.context_length;
   return c;
 }
-function cleanConfig(value) {
+export function cleanConfig(value) {
   const c = value?.text_config ?? value;
   const out = {};
   for (const [k, max] of Object.entries(dimensions)) if (positive(c?.[k]) && c[k] <= max) out[k] = c[k];
@@ -111,7 +114,8 @@ export function estimate(file, config, machine, context = 4096) {
   const gguf = !file.format || file.format==='gguf';
   // Llama.cpp's sliding cache and recurrent state allocation differ from tensor backends.
   const hybrid = gguf ? estimateHybridCache(c,context) : null;
-  const uniform = /^(?:llama|mistral|qwen2|qwen3|smollm3)$/.test(c.model_type) && !c.sliding_window &&
+  // MoE feed-forward experts don't change KV rows when attention itself is uniform.
+  const uniform = /^(?:llama|mistral|qwen2(?:_?moe)?|qwen3(?:_?moe)?|smollm3|gemma|olmo|olmo2|granite|phi3|bloom|gptneox|gpt2)$/.test(c.model_type) && !c.sliding_window &&
     (!c.layer_types || (c.layer_types.length===c.num_hidden_layers && c.layer_types.every(t=>t==='full_attention'))) &&
     positive(width) && width <= 2048 && c.num_hidden_layers && c.num_key_value_heads && c.num_key_value_heads <= c.num_attention_heads;
   const base = Math.ceil(file.size * 1.08 + 0.5 * GiB);
@@ -127,6 +131,10 @@ export function estimate(file, config, machine, context = 4096) {
 // Only the selected GGUF (or shortest downloadable candidate during fit search)
 // needs a header probe. Do not share another quantization's physical layer map.
 export async function estimateGGUF(entry,file,machine,context=4096){
-  const config=await ggufCacheConfig({repo:entry.repo,revision:entry.revision,name:file.name,size:file.size});
-  return estimate(file,config ?? (entry.config.model_type==='lfm3'?{}:entry.config),machine,context);
+  const config=await ggufArtifactConfig({repo:entry.repo,revision:entry.revision,name:file.name,size:file.size});
+  // Missing/unsupported file metadata must not fall back to the repository's
+  // base model: conversions, looped models and subfolders may have different
+  // layouts. A reported context limit remains a display hint, not cache proof.
+  const modelContextLimit=config?.runConfig?.max_position_embeddings;
+  return {...estimate(file,config?.cacheConfig ?? config?.runConfig ?? {max_position_embeddings:entry.config?.max_position_embeddings},machine,context),...(modelContextLimit&&{modelContextLimit})};
 }

@@ -4,7 +4,7 @@ import { constants as C } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import {ggufActions} from './gguf-actions.js'
-import {parseGGUFCacheConfig} from './gguf-cache-config.js'
+import {parseGGUFCacheConfig,parseGGUFRunConfig} from './gguf-cache-config.js'
 
 const digest = (x) => createHash('sha256').update(x).digest('hex')
 const nofollow = C.O_NOFOLLOW || 0
@@ -20,7 +20,7 @@ function descriptor({ repo, revision, name, size, sha256, transport }) {
   return { repo, revision, name, size, sha256, transport:transportMode(transport) }
 }
 const key = (d) => digest(JSON.stringify([d.repo, d.revision, d.name]))
-const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, part, error, operations, cacheConfig, transport, activeTransport, xetReceived }) => ({ transport,...(cacheConfig&&{cacheConfig:structuredClone(cacheConfig)}), ...(status==='downloading'&&activeTransport&&{activeTransport}), ...(operations&&{operations}), id, repo, revision, name, size, sha256, received:status==='downloading'&&activeTransport==='xet'?(xetReceived??0):received, status, path, removePath: status === 'completed' ? path : part, error })
+const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, part, error, operations, cacheConfig, runConfig, transport, activeTransport, xetReceived }) => ({ transport,...(runConfig&&{runConfig:{...runConfig}}),...(cacheConfig&&{cacheConfig:structuredClone(cacheConfig)}), ...(status==='downloading'&&activeTransport&&{activeTransport}), ...(operations&&{operations}), id, repo, revision, name, size, sha256, received:status==='downloading'&&activeTransport==='xet'?(xetReceived??0):received, status, path, removePath: status === 'completed' ? path : part, error })
 const locate = (root, d) => {
   const id = key(d), dir = path.join(root, id)
   // Never use a Hub path component as a directory or a writable host filename.
@@ -85,7 +85,7 @@ async function fetchWeights(job, request, headers, signal) {
 
 async function actionsFor(j){
   let fd;try{fd=await safeFile(j.path,C.O_RDONLY);if(stamp(await fd.stat({bigint:true}))!==j.verified)return;
-    const prefix=Buffer.alloc(Math.min(j.size,128*1024));const {bytesRead}=await fd.read(prefix,0,prefix.length,0);const header=prefix.subarray(0,bytesRead);j.cacheConfig=parseGGUFCacheConfig(header);return ggufActions(header);
+    const prefix=Buffer.alloc(Math.min(j.size,128*1024));const {bytesRead}=await fd.read(prefix,0,prefix.length,0);const header=prefix.subarray(0,bytesRead);j.runConfig=parseGGUFRunConfig(header);j.cacheConfig=parseGGUFCacheConfig(header);return ggufActions(header);
   }catch{/* Leave unsupported/unreadable metadata unclassified. */}finally{await fd?.close();}
 }
 export class Downloads {

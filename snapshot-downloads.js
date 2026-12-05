@@ -1,3 +1,5 @@
+import {cleanConfig} from './catalog.js';
+import {contextLength} from './format-catalog.js';
 import {transportMode,transportResponse} from './transport.js'
 // Flat, pinned, data-only Hub snapshots. A completed receipt is the publication
 // boundary. Restart reuses verified whole files; an interrupted file restarts.
@@ -44,7 +46,7 @@ async function persist(j,complete=false){
   const temp=path.join(j.dir,`receipt-${randomUUID()}.tmp`);await fs.writeFile(temp,JSON.stringify({manifest:j.m,done:j.done,partial:j.partial,complete}),{flag:'wx',mode:0o600});
   const s=await stat(temp);await fs.rename(temp,p);j.receipt=stamp(s);
 }
-const view=j=>({transport:j.m.transport,...(j.status==='downloading'&&j.activeTransport&&{activeTransport:j.activeTransport}),id:j.id,repo:j.m.repo,revision:j.m.revision,name:j.m.name,format:j.m.format,size:j.m.size,fileCount:j.m.files.length,received:j.status==='downloading'&&j.activeTransport==='xet'?(j.xetReceived??j.received):j.received,status:j.status,error:j.error,...(j.m.storageOnly&&{storageOnly:true,operations:[]}),...(j.operations&&{operations:j.operations}),path:j.dir,removePath:j.dir});
+const view=j=>({transport:j.m.transport,...(j.status==='downloading'&&j.activeTransport&&{activeTransport:j.activeTransport}),id:j.id,repo:j.m.repo,revision:j.m.revision,name:j.m.name,format:j.m.format,size:j.m.size,fileCount:j.m.files.length,received:j.status==='downloading'&&j.activeTransport==='xet'?(j.xetReceived??j.received):j.received,status:j.status,error:j.error,...(j.m.storageOnly&&{storageOnly:true,operations:[]}),...(j.operations&&{operations:j.operations}),...(j.runConfig&&{runConfig:j.runConfig,cacheConfig:j.cacheConfig}),path:j.dir,removePath:j.dir});
 // These are candidate actions, not a runtime attestation. Read only the small,
 // pinned configuration via its managed file identity, never arbitrary sidecars.
 async function actionsFor(j){
@@ -55,7 +57,8 @@ async function actionsFor(j){
     const st=await fd.stat({bigint:true});if(!regular(st)||stamp(st)!==j.done[f.name]||st.size!==BigInt(f.size))return [];
     const bytes=Buffer.alloc(f.size);let n=0;while(n<f.size){const r=await fd.read(bytes,n,f.size-n,n);if(!r.bytesRead)return [];n+=r.bytesRead;}
     if(hasher(f).update(bytes).digest('hex')!==oid(f))return [];
-    const c=JSON.parse(bytes),sf=j.m.format==='safetensors';if(!j.m.files.some(f=>f.name==='tokenizer.json')||c.auto_map||c.custom_generate)return [];
+    const c=JSON.parse(bytes),sf=j.m.format==='safetensors';const meta=cleanConfig(c),ctx=contextLength(c),layers=(c.text_config??c).n_layer??meta.num_hidden_layers;
+    j.runConfig={...(ctx&&{max_position_embeddings:ctx}),...(Number.isSafeInteger(layers)&&layers>0&&layers<=1024&&{num_hidden_layers:layers}),...(meta.model_type&&{model_type:meta.model_type})};j.cacheConfig={...meta,...j.runConfig};if(!j.m.files.some(f=>f.name==='tokenizer.json')||c.auto_map||c.custom_generate)return [];
     if(sf&&c.model_type==='whisper'&&j.m.files.some(f=>f.name==='model.safetensors'))return ['transcribe'];
     if(sf&&c.model_type==='llava'&&c.vision_config?.model_type==='clip_vision_model'&&(c.text_config?.model_type??'llama')==='llama')return ['chat','vision'];
     return ['llama','qwen2','qwen3','gemma','gemma2','mistral',...(sf?['gpt2']:[])].includes(c.model_type)?['chat']:[];

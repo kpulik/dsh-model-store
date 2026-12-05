@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { details, estimate, hardware } from '../catalog.js';
+import { details, estimate, estimateGGUF, hardware } from '../catalog.js';
 import { card, search } from '../hub-browser.js';
 import { Downloads } from '../downloads.js';
 
@@ -22,8 +22,9 @@ assert.ok(publisher.markdown.length > 100 && publisher.revision === example.revi
 const entry = await details(repo);
 const file = entry.files.find(f => f.name === 'stories260K-f32.gguf');
 assert.ok(file && file.size > 0 && file.size < 2_000_000, 'fixture fits smoke budget');
-const fit = estimate(file, entry.config, await hardware(), 4096);
-assert.ok(fit.label && fit.note);
+const host=hardware(), context=512;
+const fit = await estimateGGUF(entry, file, host, context);
+assert.ok(fit.bytes > file.size && fit.basis === 'architecture', 'selected fixture uses measured architecture, not a guessed total');
 const base = await realpath(tmpdir());
 const root = await mkdtemp(join(base, 'dsh-store-smoke-'));
 const store = new Downloads(root);
@@ -44,7 +45,9 @@ try {
   assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256);
   await store.close();
   reopened = new Downloads(root);
-  assert.ok((await reopened.list()).some(j => j.id === job.id && j.status === 'completed'));
+  const installed=(await reopened.list()).find(j=>j.id===job.id && j.status==='completed');
+  assert.ok(installed?.runConfig?.max_position_embeddings >= context, 'reopened file recovers its real context limit');
+  assert.equal(estimate(file,installed.cacheConfig,host,context).bytes,fit.bytes,'Discover and the reopened download agree');
   // Delete only the model this run downloaded, under its unique temporary root.
   assert.equal(await realpath(job.path), join(root, initial.id, 'model.gguf'));
   assert.deepEqual(await reopened.remove(initial.id, 'model'), { id: initial.id, removed: true });
