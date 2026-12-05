@@ -20,6 +20,7 @@ async function binary() {
   }
   throw Error(install);
 }
+export {binary as llamaServerBinary};
 function auth(req, key) {
   const got=Buffer.from(req.headers.authorization || ''), want=Buffer.from(`Bearer ${key}`);
   return got.length === want.length && timingSafeEqual(got,want);

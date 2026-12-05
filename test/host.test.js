@@ -3,21 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { apply } from '../index.js';
+import { apply, registerRuntimeMaintenance } from '../index.js';
 import { Downloads } from '../downloads.js';
 import { ModelLibrary } from '../model-library.js';
 import { LocalRuntime } from '../local-runtime.js';
 
 function harness(mode='read-only', approval, services={}) {
   const box = {}, exec = {agent:{session:{}},callId:'call',signal:new AbortController().signal};
-  const ctx = {llm:{registerAdapter:()=>{}},emit:()=>{},provide:(key,value)=>box[key]=value, typert:{register:d=>box.d=d}, tools:{register:t=>box.tool=t},effect:f=>box.close=f(),sandboxPolicy:{resolve:()=>({mode})},get:()=>approval,...services};
+  const ctx = {llm:{registerAdapter:()=>{}},emit:()=>{},provide:(key,value)=>box[key]=value, typert:{register:d=>box.d=d}, tools:{register:t=>box.tool=t},effect:f=>{const previous=box.close,dispose=f();box.close=async()=>{try{await dispose?.();}finally{await previous?.();}};},sandboxPolicy:{resolve:()=>({mode})},get:()=>approval,...services};
   apply(ctx); return {...box,exec};
 }
 const revision = 'a'.repeat(40), id = '1'.repeat(64);
 test('publishes matching methods; RPC rejects nonowners and missing scope', async () => {
   const {modelStore:s,d,close} = harness();
   assert.equal(s.typertRemote.service,s);
-  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','cancel','pause','resume','remove','fileEstimate','localEstimate','transfers','updateStatus','applyStoreUpdate','setDownloadLocation','setMemoryProtection','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']);
+  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','cancel','pause','resume','remove','fileEstimate','localEstimate','transfers','updateStatus','applyStoreUpdate','runtimeUpdates','checkRuntimeUpdates','setRuntimeAuto','setDownloadLocation','setMemoryProtection','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']);
   for(const desc of d.invocations) {
     assert.equal(typeof s[desc.method],'function');
     for (const principal of [undefined,{kind:'guest'}]) {
@@ -39,7 +39,7 @@ test('openLocal routes only the new session; the agent tool cannot start or stop
   });
   assert.deepEqual(await modelStore.openLocal.call({ctx:{invocation:{peer:{principal:{kind:'owner'}}}}},id),{sessionId:'fresh',...selected});
   assert.deepEqual(calls,[selected]);
-  for (const action of ['openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']) await assert.rejects(tool.execute({action,id},exec),/Invalid/);
+  for (const action of ['runtimeUpdates','checkRuntimeUpdates','setRuntimeAuto','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']) await assert.rejects(tool.execute({action,id},exec),/Invalid/);
   await close();
 });
 test('all library changes fail closed before execution', async () => {
@@ -163,6 +163,14 @@ test('transfers is a small owner RPC that excludes completed files and internal 
 test('owner local estimate and settings use the selected completed model, never caller metadata',async t=>{
  const tmp=await fs.realpath(os.tmpdir()),home=await fs.mkdtemp(path.join(tmp,'dsh-bounds-rpc-'));t.after(async()=>{assert.equal(path.dirname(home),tmp);assert.ok(path.basename(home).startsWith('dsh-bounds-rpc-'));await fs.rm(home,{recursive:true});});t.mock.method(os,'homedir',()=>home);const j={id,repo:'Qwen/Qwen3-4B',format:'gguf',size:2**30,status:'completed',runConfig:{max_position_embeddings:16384,num_hidden_layers:12},cacheConfig:{model_type:'qwen3',num_hidden_layers:12,hidden_size:1024,num_attention_heads:8,num_key_value_heads:4}};t.mock.method(ModelLibrary.prototype,'list',async()=>[j]);const {modelStore:s,close}=harness();t.after(close);const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
  const call=(name,...args)=>s[name].call(owner,...args);assert.equal((await call('state')).settingsFieldsById[id][0].max,16384);const low=(await call('localEstimate',id,4096)).estimate,high=(await call('localEstimate',id,8192)).estimate;assert.equal(high.breakdown.contextAllowance,2*low.breakdown.contextAllowance);await assert.rejects(call('localEstimate',id,16385),/outside/);await assert.rejects(call('saveSettings',id,{gpuLayers:13}),/GPU/);await call('saveSettings',id,{reasoningMode:'think',contextLength:16384});assert.equal((await call('state')).settingsById[id].reasoningMode,'think');await assert.rejects(call('openTemporary',id,{contextLength:17000}),/context/i);
+});
+test('runtime maintenance waits for transfers and lease operations and disposes both timers on shutdown',async t=>{
+ const timers=[],cleared=[];for(const name of ['setTimeout','setInterval'])t.mock.method(globalThis,name,(fn,ms)=>{const timer={fn,ms,unref(){this.unreferenced=true;}};timers.push(timer);return timer;});for(const name of ['clearTimeout','clearInterval'])t.mock.method(globalThis,name,timer=>cleared.push(timer));
+ let busy,dispose,release,status='stopped',jobs=[],ticks=0,closed=false;const ops={embedLocal:()=>new Promise(r=>release=r)};
+ registerRuntimeMaintenance({effect:f=>dispose=f()},ops,'/test', {state:()=>({status})},{list:async()=>jobs},o=>{assert.equal(o.directory,'/test');busy=o.busy;return {status:async()=>'status',check:async()=>'check',setAuto:async(id,v)=>[id,v],tick:async()=>{ticks++;},close:async()=>{closed=true;}};});
+ assert.equal(await ops.runtimeUpdates(),'status');assert.equal(await ops.checkRuntimeUpdates(),'check');assert.deepEqual(await ops.setRuntimeAuto('mlx',false),['mlx',false]);assert.deepEqual(timers.map(t=>[t.ms,t.unreferenced]),[[30000,true],[300000,true]]);
+ assert.equal(await busy(),false);for(status of ['starting','processing','running','verifying','stopping'])assert.equal(await busy(),true);status='stopped';for(const s of ['queued','downloading','verifying']){jobs=[{status:s}];assert.equal(await busy(),true);}jobs=[{status:'paused'},{status:'completed'}];const lease=ops.embedLocal();assert.equal(await busy(),true);release();await lease;assert.equal(await busy(),false);
+ timers.forEach(t=>t.fn());assert.equal(ticks,2);await dispose();assert.deepEqual(cleared,timers);assert.ok(closed);assert.equal(await busy(),true);timers.forEach(t=>t.fn());assert.equal(ticks,2);
 });
 test('owner memory policy persists across service instances, invalid and tool requests cannot relax it',async t=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'dsh-guard-rpc-'));

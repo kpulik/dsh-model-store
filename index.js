@@ -13,6 +13,7 @@ import { validateRunSettings,runSettingsFields } from './run-settings.js';
 import { LocalRuntime,backendAvailability } from './local-runtime.js';
 import {embedGGUF,embeddingInput,embeddingBackend} from './embeddings.js';
 import {audioInput,transcribeWav} from './audio-operation.js';
+import { createRuntimeUpdates } from './runtime-updates.js';
 import { createUpdater } from './updates.js';
 import { LocalControl } from './local-control.js';
 import { LOCAL_PROVIDER, registerLocalProvider, temporaryCompletion } from './local-provider.js';
@@ -20,7 +21,7 @@ import { LOCAL_PROVIDER, registerLocalProvider, temporaryCompletion } from './lo
 const service = 'modelStore', pkg = 'dsh-model-store';
 const sorts = ['downloads','likes','lastModified','trending'];
 const fields = Object.freeze({ search: ['query','sort','filters'], details: ['repo','context'], card: ['repo','revision'], state: [], start: ['repo','revision','name','transport'], cancel:['id'], pause: ['id'], resume: ['id'], remove: ['id','kind'] });
-const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], localEstimate:['id','context'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
+const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], localEstimate:['id','context'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], runtimeUpdates:[], checkRuntimeUpdates:[], setRuntimeAuto:['id','enabled'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
 const writes = new Set(['start','cancel','pause','resume','remove']);
 const json = { mode: 'src-json' };
 const members = Object.entries(rpcFields).map(([name, keys]) => ({ kind:'method', name, signature:`${name}(${keys.join(', ')})` }));
@@ -151,6 +152,20 @@ function tool(ctx, ops) {
     },
   };
 }
+// Only the owner RPC and its periodic timer can invoke runtime maintenance. Keep
+// a reservation while an operation is entering/leaving the library as well as
+// while a background transfer, chat server or one-shot verified lease is active.
+export function registerRuntimeMaintenance(ctx,ops,directory,local,downloads,create=createRuntimeUpdates){
+  let entering=0,closed=false;
+  const occupied=()=>closed||entering>0||!['idle','stopped','error'].includes(local.state().status);
+  const busy=async()=>occupied()||(await downloads.list()).some(j=>!['completed','paused','error','cancelled'].includes(j.status))||occupied();
+  const manager=create({directory,busy});
+  for(const key of ['start','pause','resume','cancel','remove','setDownloadLocation','checkBackends','openLocal','stopLocal','openTemporary','temporaryTurn','embedLocal','transcribeLocal']){
+    const call=ops[key];ops[key]=async(...args)=>{entering++;try{manager.foreground?.();return await call(...args);}finally{entering--;}};
+  }
+  Object.assign(ops,{runtimeUpdates:()=>manager.status(),checkRuntimeUpdates:()=>manager.check(),setRuntimeAuto:(id,enabled)=>manager.setAuto(id,enabled)});
+  ctx.effect(()=>{const tick=()=>{if(!closed)void manager.tick().catch(()=>{});};const first=setTimeout(tick,30000),interval=setInterval(tick,300000);first.unref();interval.unref();return async()=>{closed=true;clearTimeout(first);clearInterval(interval);await manager.close();};},'check managed runtime updates');
+}
 export const inject = ['typert','tools','sandboxPolicy','llm','sessionController']; // Optional attachments are resolved with ctx.get().
 export function apply(ctx) {
   const root = path.join(os.homedir(),'.dsh-model-store','models'), downloads = new StorageLibrary(root), settings=new ModelSettings(path.join(path.dirname(root),'run-settings'));
@@ -175,6 +190,7 @@ export function apply(ctx) {
   const updater=createUpdater({cacheDir:path.dirname(root),manager:()=>ctx.get('pluginManager'),busy:async()=>!['idle','stopped','error'].includes(local.state().status)||(await downloads.list()).some(j=>['queued','downloading','verifying'].includes(j.status))});
   Object.assign(ops,{updateStatus:updater.status,applyStoreUpdate:updater.applyUpdate});
   ctx.effect(()=>{const tick=()=>{if(ctx.get('pluginManager'))void updater.latest().catch(()=>{});};const first=setTimeout(tick,30000),daily=setInterval(tick,3600000);first.unref();daily.unref();return ()=>{clearTimeout(first);clearInterval(daily);updater.close();};},'check model store updates');
+  registerRuntimeMaintenance(ctx,ops,path.dirname(root),local,downloads);
   // The Cordis tracker rebinds this.ctx to the caller, as with a native Service.
   const remote = {ctx,[Symbol.for('cordis.tracker')]:{property:'ctx',associate:service}};
   for (const method of Object.keys(rpcFields)) remote[method] = function (...args) {
