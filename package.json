@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-store",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Find public GGUF models on Hugging Face, estimate memory and download verified weights from DeepSeek Harness.",
   "private": true,
   "icon": "./icon.svg",
@@ -8,7 +8,7 @@
   "type": "module",
   "repository": { "type": "git", "url": "https://github.com/kpulik/dsh-model-store.git" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "catalog.js", "downloads.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "docs/research.md"],
-  "scripts": { "test": "node --test test/*.test.js", "build": "node --check index.js && node --check catalog.js && node --check downloads.js && node --check client.js", "smoke": "node scripts/smoke.js" },
+  "files": ["index.js", "catalog.js", "hub-browser.js", "downloads.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "docs/research.md"],
+  "scripts": { "test": "node --test test/*.test.js", "build": "node --check index.js && node --check catalog.js && node --check hub-browser.js && node --check downloads.js && node --check client.js", "smoke": "node scripts/smoke.js" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-connection", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar"] } }
 }

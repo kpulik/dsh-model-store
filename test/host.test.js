@@ -15,7 +15,7 @@ const revision = 'a'.repeat(40), id = '1'.repeat(64);
 test('publishes matching methods; RPC rejects nonowners and missing scope', async () => {
   const {modelStore:s,d,close} = harness();
   assert.equal(s.typertRemote.service,s);
-  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','state','start','pause','resume','remove']);
+  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','pause','resume','remove']);
   for(const desc of d.invocations) {
     assert.equal(typeof s[desc.method],'function');
     for (const principal of [undefined,{kind:'guest'}]) {
@@ -69,10 +69,26 @@ test('search accepts old arguments and validates new sort keys on both surfaces'
   const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
   assert.deepEqual(JSON.parse(await tool.execute({action:'search'},exec)),[]);
   assert.deepEqual(await modelStore.search.call(owner,'gguf'),[]);
-  for(const sort of ['likes','lastModified']) await tool.execute({action:'search',sort},exec);
+  for(const sort of ['likes','lastModified','trending']) await tool.execute({action:'search',sort},exec);
   assert.throws(()=>modelStore.search.call(owner,'gguf','bogus'),/Invalid search sort/);
   await assert.rejects(tool.execute({action:'search',sort:'bogus'},exec),/Invalid search sort/);
-  assert.deepEqual(observed,['downloads','downloads','likes','lastModified']);
+  assert.deepEqual(observed,['downloads','downloads','likes','lastModified','trendingScore']);
+  await close();
+});
+test('model card is a pinned read, requires no mutation approval',async t=>{
+  const {tool,exec,close} = harness('read-only');
+  t.mock.method(globalThis,'fetch',async u=>new URL(u).pathname.endsWith('/README.md') ? new Response('# Publisher card') : Response.json({id:'a/b',sha:revision,private:false,gated:false,disabled:false}));
+  const result=JSON.parse(await tool.execute({action:'card',repo:'a/b',revision},exec));
+  assert.equal(result.markdown,'# Publisher card'); assert.equal(result.revision,revision);
+  await assert.rejects(tool.execute({action:'card',repo:'a/b',revision:'main'},exec),/revision/);
+  await close();
+});
+test('multi-part listings use aggregate estimates and are never download targets',async t=>{
+  const {tool,exec,close}=harness('danger-full-access');
+  t.mock.method(globalThis,'fetch',async()=>Response.json({id:'a/b',sha:revision,siblings:[1,2].map(i=>({rfilename:`Q4_K_M/m-Q4_K_M-0000${i}-of-00002.gguf`,size:2**30,lfs:{size:2**30,sha256:id}}))}));
+  const result=JSON.parse(await tool.execute({action:'details',repo:'a/b'},exec));
+  assert.equal(result.files.length,0);assert.equal(result.sharded.length,1);assert.equal(result.sharded[0].size,2**31);assert.ok(result.sharded[0].estimate.bytes>2**31);
+  await assert.rejects(tool.execute({action:'start',repo:'a/b',revision,name:result.sharded[0].name},exec),/not a downloadable/);
   await close();
 });
 test('capacity falls back to nearest existing parent, and remains nullable on inspection failure',async t=>{

@@ -5,12 +5,20 @@ import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { details, estimate, hardware, search } from '../catalog.js';
+import { details, estimate, hardware } from '../catalog.js';
+import { card, search } from '../hub-browser.js';
 import { Downloads } from '../downloads.js';
 
 const repo = 'ggml-org/test-model-stories260K';
 const results = await search('stories260K');
 assert.ok(results.some(m => m.id === repo), 'search returned the public fixture');
+const trending = await search('', 'trending');
+assert.ok(trending.length > 0, 'Hub returned trending GGUF repositories');
+// Read a real publisher card and fit metadata, but never fetch its weights.
+const example = await details('unsloth/Qwen4-35B-A3B-GGUF');
+assert.ok(example.sharded.some(v => v.parts > 1 && v.size > 0), 'browser can compare the screenshot repository’s split variants');
+const publisher = await card(example.repo, example.revision);
+assert.ok(publisher.markdown.length > 100 && publisher.revision === example.revision, 'selected revision has publisher content');
 const entry = await details(repo);
 const file = entry.files.find(f => f.name === 'stories260K-f32.gguf');
 assert.ok(file && file.size > 0 && file.size < 2_000_000, 'fixture fits smoke budget');
@@ -44,7 +52,7 @@ try {
   await reopened.close();
   reopened = new Downloads(root);
   assert.equal((await reopened.list()).length, 0, 'deleted model must not reappear');
-  console.log(JSON.stringify({ repo, revision: entry.revision, name: file.name, verifiedBytes: bytes.length, sha256: file.sha256, estimate: fit, persisted: true, removed: true }, null, 2));
+  console.log(JSON.stringify({ repo, revision: entry.revision, name: file.name, verifiedBytes: bytes.length, sha256: file.sha256, estimate: fit, trendingResults: trending.length, cardCharacters: publisher.markdown.length, splitVariants: example.sharded.length, persisted: true, removed: true }, null, 2));
 } finally {
   await (reopened || store).close();
   const target = await realpath(root);
