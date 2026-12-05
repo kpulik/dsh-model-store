@@ -10,7 +10,7 @@ function mock(t, fn) { t.mock.method(globalThis,'fetch',async (url,o) => { asser
 
 test('details pins files, rejects helpers, shards, unsafe names and inconsistent hashes/sizes',async t => {
   mock(t,u => { assert.equal(u.pathname,'/api/models/'+repo); assert.equal(u.searchParams.get('blobs'),'true'); return Response.json({id:repo,sha:revision,config,siblings:[...['m-q4.gguf','../m.gguf','m-00001-of-00002.gguf','mmproj-F16.gguf','adapter.gguf','m-MTP-f16.gguf','vocab.gguf','m.imatrix.gguf','nul.gguf','test.bin','sub/m.gguf'].map(x => sibling(x)),{...sibling('bad.gguf'),size:999},{...sibling('bad2.gguf'),lfs:{size:234,sha256:'abc'}}]}); });
-  assert.deepEqual(await details(repo),{repo,revision,files:[{name:'m-q4.gguf',size:234,sha256}],sharded:[],config});
+  assert.deepEqual(await details(repo),{repo,revision,files:[{name:'m-q4.gguf',size:234,sha256}],sharded:[],config,formats:['gguf'],capabilities:[],snapshots:[]});
 });
 test('complete contiguous shard sets only are read-only, safely summed by folder and prefix', async t => {
   const part = (p,i,total=2,size=10) => sibling(`${p}-${String(i).padStart(5,'0')}-of-${String(total).padStart(5,'0')}.gguf`,size);
@@ -45,11 +45,11 @@ test('GGUF summary contributes only safe architecture/context hints; use selecte
   assert.equal(entry.files[0].size,234);
   assert.match(estimate(entry.files[0],entry.config,machine,4096).note,/exceeds the reported 2048-token/);
 });
-test('size-only estimates are provisional, context-sensitive and conservative near capacity', () => {
+test('unknown layouts cannot turn weight size into cache bytes or a positive fit', () => {
   const file = {size:2**30}, m = {...machine, unified:false};
   const small = estimate(file,{},m,4096), long = estimate(file,{},m,8192);
-  assert.equal(small.label,'Likely fits'); assert.equal(small.basis,'size'); assert.equal(small.provisional,true);
-  assert.match(small.note,/Provisional/); assert.match(small.note,/not GPU VRAM/); assert.ok(long.bytes > small.bytes);
+  assert.equal(small.label,'Uncertain'); assert.equal(small.basis,'unknown'); assert.equal(small.provisional,true);
+  assert.match(small.note,/Unknown cache/); assert.match(small.note,/not GPU VRAM/); assert.equal(long.bytes,null); assert.equal(small.breakdown.contextAllowance,null);
   assert.equal(estimate(file,{},m,65536).label,'Uncertain');
   assert.equal(estimate({size:8*2**30},{},m).label,'Uncertain'); assert.equal(estimate({size:16*2**30},{},m).label,'Exceeds budget');
   assert.equal(estimate(file,{},{}).label,'Uncertain');

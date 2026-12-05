@@ -4,7 +4,7 @@
 
 LM Studio separates finding a repository, choosing a quantization and loading the resulting artifact. Its [`lms get` reference](https://lmstudio.ai/docs/cli/local-models/get) documents GGUF/MLX format filters, `@quantization` selection, staff picks and storage in the local model directory. [`lms load --estimate-only`](https://lmstudio.ai/docs/cli/local-models/load) runs a separate estimate for a local model without loading it. It considers context length, GPU offload, flash attention and vision support. These are documented behaviors, not a published estimation formula.
 
-**Design choice:** show a repository first and its files second. Keep download size separate from memory needed for inference. Unlike LM Studio, this plugin estimates before download and has no runtime integration.
+**Design choice:** show a repository first and its files second. Keep download size separate from memory needed for inference. The store estimates before download. Runtime loading is a separate, explicit action for the verified artifact.
 
 ## Unsloth Studio
 

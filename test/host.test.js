@@ -5,17 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { apply } from '../index.js';
 import { Downloads } from '../downloads.js';
+import { ModelLibrary } from '../model-library.js';
+import { LocalRuntime } from '../local-runtime.js';
 
-function harness(mode='read-only', approval) {
+function harness(mode='read-only', approval, services={}) {
   const box = {}, exec = {agent:{session:{}},callId:'call',signal:new AbortController().signal};
-  const ctx = {provide:(key,value)=>box[key]=value, typert:{register:d=>box.d=d}, tools:{register:t=>box.tool=t},effect:f=>box.close=f(),sandboxPolicy:{resolve:()=>({mode})},get:()=>approval};
+  const ctx = {llm:{registerAdapter:()=>{}},emit:()=>{},provide:(key,value)=>box[key]=value, typert:{register:d=>box.d=d}, tools:{register:t=>box.tool=t},effect:f=>box.close=f(),sandboxPolicy:{resolve:()=>({mode})},get:()=>approval,...services};
   apply(ctx); return {...box,exec};
 }
 const revision = 'a'.repeat(40), id = '1'.repeat(64);
 test('publishes matching methods; RPC rejects nonowners and missing scope', async () => {
   const {modelStore:s,d,close} = harness();
   assert.equal(s.typertRemote.service,s);
-  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','pause','resume','remove']);
+  assert.deepEqual(d.invocations.map(d=>d.method),['search','details','card','state','start','cancel','pause','resume','remove','fileEstimate','transfers','updateStatus','applyStoreUpdate','setDownloadLocation','setMemoryProtection','openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']);
   for(const desc of d.invocations) {
     assert.equal(typeof s[desc.method],'function');
     for (const principal of [undefined,{kind:'guest'}]) {
@@ -25,13 +27,28 @@ test('publishes matching methods; RPC rejects nonowners and missing scope', asyn
   await assert.rejects(s.details.call({ctx:{invocation:{peer:{principal:{kind:'owner'}}}}},'a/b',0),/context/);
   await close();
 });
+test('openLocal routes only the new session; the agent tool cannot start or stop inference',async t=>{
+  t.mock.method(ModelLibrary.prototype,'list',async()=>[{id,format:'gguf',status:'completed'}]);
+  const selected={provider:'dsh-model-store-local',model:id}, calls=[];
+  t.mock.method(LocalRuntime.prototype,'status',()=>({status:'running',id,name:'test.gguf'}));
+  t.mock.method(LocalRuntime.prototype,'connection',job=>assert.equal(job,id));
+  const {modelStore,tool,exec,close}=harness('danger-full-access',undefined,{
+    llm:{registerAdapter(){},resolveCallConfig:async r=>assert.deepEqual(r,selected)},
+    sessionController:{create:async r=>{assert.deepEqual(r,{agentPreset:'dsh-model-store-chat'});return {sessionId:'fresh'};},
+      resolveAgent:async sid=>{assert.equal(sid,'fresh');return {agent:{model:{select:r=>calls.push(r)}}};}},
+  });
+  assert.deepEqual(await modelStore.openLocal.call({ctx:{invocation:{peer:{principal:{kind:'owner'}}}}},id),{sessionId:'fresh',...selected});
+  assert.deepEqual(calls,[selected]);
+  for (const action of ['openLocal','stopLocal','saveSettings','resetSettings','checkBackends','openTemporary','temporaryTurn','endTemporary','readPage','embedLocal','transcribeLocal']) await assert.rejects(tool.execute({action,id},exec),/Invalid/);
+  await close();
+});
 test('all library changes fail closed before execution', async () => {
   for(const mode of ['read-only','workspace-write']) {
     for(const decision of [undefined,'rejected','cancelled','unavailable','unexpected']) {
       const requests = [];
       const {tool,exec,close} = harness(mode, decision && {request:r=>{requests.push(r);return decision}});
-      for(const args of [{action:'start',repo:'a/b',revision,name:'m.gguf'},{action:'pause',id},{action:'resume',id},{action:'remove',id,kind:'model'}]) await assert.rejects(tool.execute(args,exec),/approv/);
-      assert.equal(requests.length,decision ? 4 : 0);
+      for(const args of [{action:'start',repo:'a/b',revision,name:'m.gguf'},{action:'pause',id},{action:'resume',id},{action:'cancel',id},{action:'remove',id,kind:'model'}]) await assert.rejects(tool.execute(args,exec),/approv/);
+      assert.equal(requests.length,decision ? 5 : 0);
       assert.ok(requests.every(r=>r.agent===exec.agent && r.callId===exec.callId));
       await close();
     }
@@ -49,7 +66,7 @@ test('remove validates the exact ID and never accepts filesystem paths', async t
   const calls = [];
   const fake = async (id,kind) => { calls.push([id,kind]); return {removed:id}; };
   // Stand in for the manager method; no actual library access or deletion.
-  t.mock.method(Downloads.prototype,'remove',fake);
+  t.mock.method(ModelLibrary.prototype,'list',async()=>[{id}]);t.mock.method(Downloads.prototype,'remove',fake);
   const {tool,exec,modelStore,close} = harness('danger-full-access');
   const owner = {ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
   await assert.rejects(tool.execute({action:'remove',id:'../other',kind:'transfer'},exec),/Invalid download ID/);
@@ -87,7 +104,7 @@ test('multi-part listings use aggregate estimates and are never download targets
   const {tool,exec,close}=harness('danger-full-access');
   t.mock.method(globalThis,'fetch',async()=>Response.json({id:'a/b',sha:revision,siblings:[1,2].map(i=>({rfilename:`Q4_K_M/m-Q4_K_M-0000${i}-of-00002.gguf`,size:2**30,lfs:{size:2**30,sha256:id}}))}));
   const result=JSON.parse(await tool.execute({action:'details',repo:'a/b'},exec));
-  assert.equal(result.files.length,0);assert.equal(result.sharded.length,1);assert.equal(result.sharded[0].size,2**31);assert.ok(result.sharded[0].estimate.bytes>2**31);
+  assert.equal(result.files.length,0);assert.equal(result.sharded.length,1);assert.equal(result.sharded[0].size,2**31);assert.equal(result.sharded[0].estimate.breakdown.weights,2**31);assert.equal(result.sharded[0].estimate.bytes,null);
   await assert.rejects(tool.execute({action:'start',repo:'a/b',revision,name:result.sharded[0].name},exec),/not a downloadable/);
   await close();
 });
@@ -112,11 +129,45 @@ test('catalog output is pinned and untrusted caller metadata cannot override it'
   const {tool,exec,close} = harness('danger-full-access');
   t.mock.method(globalThis,'fetch',async ()=>Response.json({id:'a/b',sha:revision,siblings:[{rfilename:'m.gguf',size:16,lfs:{size:16,sha256:id}}]}));
   const d=JSON.parse(await tool.execute({action:'details',repo:'a/b',context:4096},exec));
-  assert.equal(d.files[0].name,'m.gguf');assert.equal(d.revision,revision);assert.ok(d.files[0].estimate.bytes>16);
+  assert.equal(d.files[0].name,'m.gguf');assert.equal(d.revision,revision);assert.equal(d.files[0].estimate.bytes,null);
   const args={action:'start',repo:'a/b',revision,name:'m.gguf'};
   await assert.rejects(tool.execute({...args,sha256:id},exec),/Invalid/);
   await assert.rejects(tool.execute({...args,revision:'b'.repeat(40)},exec),/changed/);
   await assert.rejects(tool.execute({...args,name:'else.gguf'},exec),/not a downloadable/);
   await assert.rejects(tool.execute(args,{...exec,agent:undefined}),/calling session/);
   await close();
+});
+test('pinned start forwards the validated transport; omission remains auto on both surfaces',async t=>{
+ const {tool,exec,modelStore,close}=harness('danger-full-access');t.after(close);
+ const payload={id:'a/b',sha:revision,siblings:[{rfilename:'q.gguf',size:16,lfs:{size:16,sha256:id}}]};
+ t.mock.method(globalThis,'fetch',async()=>Response.json(payload));
+ const selected=[];t.mock.method(ModelLibrary.prototype,'start',async file=>{selected.push(file);return {};});
+ const args={action:'start',repo:'a/b',revision,name:'q.gguf'},owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+ for(const transport of [undefined,'https','xet']){
+   await tool.execute(transport?{...args,transport}:args,exec);await modelStore.start.call(owner,args.repo,revision,args.name,transport);
+ }
+ await assert.rejects(tool.execute({...args,transport:'ftp'},exec),/transport/);await assert.rejects(modelStore.start.call(owner,args.repo,revision,args.name,null),/transport/);
+ assert.deepEqual(selected.map(x=>x.transport),['auto','auto','https','https','xet','xet']);assert.ok(selected.every(x=>x.sha256===id&&x.repo===args.repo&&x.revision===revision));
+});
+test('cancel validates ID, requires permission, and cannot accept a deletion kind or path',async t=>{
+ const {tool,exec,modelStore,close}=harness('read-only',{request:()=> 'allowed-once'});t.after(close);
+ t.mock.method(ModelLibrary.prototype,'list',async()=>[{id}]);const calls=[];t.mock.method(ModelLibrary.prototype,'cancel',async x=>{calls.push(x);return {id:x,removed:true};});const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+ await assert.rejects(modelStore.cancel.call(owner,'../model.gguf'),/Invalid download ID/);await assert.rejects(tool.execute({action:'cancel',id,kind:'model'},exec),/Invalid/);
+ assert.deepEqual(JSON.parse(await tool.execute({action:'cancel',id},exec)),{id,removed:true});assert.deepEqual(await modelStore.cancel.call(owner,id),{id,removed:true});assert.deepEqual(calls,[id,id]);
+});
+test('transfers is a small owner RPC that excludes completed files and internal metadata',async t=>{
+ const result={id,name:'fixture',repo:'a/b',received:16,size:40,status:'downloading',error:null,activeTransport:'xet'};
+ t.mock.method(ModelLibrary.prototype,'list',async()=>[{...result,path:'/private',removePath:'/partial',revision,sha256:id},{...result,status:'completed'}]);
+ const {tool,exec,modelStore,close}=harness();t.after(close);const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};assert.deepEqual(await modelStore.transfers.call(owner),[result]);await assert.rejects(tool.execute({action:'transfers'},exec),/Invalid/);
+});
+test('owner memory policy persists across service instances, invalid and tool requests cannot relax it',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'dsh-guard-rpc-'));
+ t.after(async()=>{assert.equal(path.dirname(dir),os.tmpdir());assert.ok(path.basename(dir).startsWith('dsh-guard-rpc-'));await fs.rm(dir,{recursive:true});});
+ t.mock.method(os,'homedir',()=>dir);
+ const owner={ctx:{invocation:{peer:{principal:{kind:'owner'}}}}};
+ const a=harness(),get=s=>s.state.call(owner).then(x=>x.memoryProtection);const policy=level=>({enabled:true,monitor:true,level});
+ assert.deepEqual(await get(a.modelStore),policy('balanced'));
+ assert.deepEqual(await a.modelStore.setMemoryProtection.call(owner,'advisory'),policy('advisory'));
+ await assert.rejects(a.tool.execute({action:'setMemoryProtection',level:'advisory'},a.exec),/Invalid/);await a.close();
+ const b=harness();try{assert.deepEqual(await get(b.modelStore),policy('advisory'));await assert.rejects(b.modelStore.setMemoryProtection.call(owner,'off'),/Invalid/);assert.deepEqual(await get(b.modelStore),policy('advisory'));}finally{await b.close();}
 });

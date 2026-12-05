@@ -1,6 +1,6 @@
 # Model store for DeepSeek Harness
 
-Find a public GGUF model on Hugging Face, compare its downloadable variants against the memory on the computer running Harness, and keep verified files in a local library. No Hugging Face login, paid API or separate daemon is required.
+Find a public GGUF, MLX or Safetensors model on Hugging Face, compare its downloadable variants against the memory on the computer running Harness, and keep verified files in a local library. No Hugging Face login, paid API or separate daemon is required.
 
 ## Install
 
@@ -12,19 +12,60 @@ Install the DSH plugin from https://github.com/kpulik/dsh-model-store.git
 
 Or clone the repository and use **Plugins > Add plugin** with the absolute path to the checkout. Local directory installs link the checkout, so keep it in place. Like other DSH plugins, the store runs on the Host and is enabled across the profile. Only install plugins from sources you trust.
 
-To upgrade, finish or pause any active transfers, then ask Harness to remove the `dsh-model-store` **plugin bundle** and install it again from the same URL. The model library is separate from the plugin package and stays on disk.
+**Updates:** While the plugin is enabled and Harness is open, the Host checks this repository’s `main` branch daily. It never installs code in the background. In **Settings → Models → Model Store updates**, choose **Check now**, review the commit, then confirm the update or reinstall. Pause transfers and stop inference first. Harness manages the package change; on versions that refuse an in-place reinstall, copy the pinned Git spec shown before removing and re-adding the **plugin bundle** in Plugins. A linked development checkout is never overwritten. Models, paused transfers, download locations and per-model settings live outside the bundle; do not remove the model library when upgrading.
 
 ## Find and download a model
 
-1. Open **Model store** in the sidebar. Search by model or publisher, or paste a Hugging Face model page URL. Discover opens on Trending, ranked by Hugging Face rather than total downloads. You can switch to downloads, likes or latest update.
-2. Select a repository to read its publisher's model card alongside the results, or follow the link to the original on Hugging Face. Use the variant picker to compare file sizes and estimated runtime memory at your intended context length. A smaller download is not necessarily a better model or a guarantee it will run.
-3. Choose a file and confirm the download. Pause and resume from the store. A completed entry shows the local file path.
-4. Open that GGUF in your preferred inference runtime. Downloading it does **not** launch a server, change your provider, or make it the active chat model in Harness.
+1. Open **Model store** in the sidebar. Search by model or publisher, or paste a Hugging Face model page URL. Discover opens on Trending, ranked by Hugging Face rather than total downloads. You can switch to downloads, likes or latest update. After submitting a search, open **Recent searches** to run it again or choose **Clear search history**. The store keeps the ten most recent distinct searches in this browser, not in your Harness chats. Typing, changing filters and opening Trending don’t add entries.
+2. Filter by format, advertised capability, parameter count, context or uploader. Turn on **Likely fits only** beside the format buttons to keep repositories with a verified downloadable variant in the selected format that is estimated to fit this Host’s memory at 4,096 tokens. The first filtered search can take longer because it checks pinned file listings, not parameter counts. A result is a memory estimate, not a promise that the backend can run it. Context and capability filters refine a bounded set of Hub results, not every repository on the Hub. Select a repository to read its publisher's model card alongside the results, or follow the link to the original on Hugging Face. Benchmark tables render inline, including common publisher HTML tables. Opening a card automatically shows its supported Hugging Face images, including charts and banners. Search results do not preload every card’s media. Mixed Markdown and static HTML, including headings, quoted tips and inline code, render without running publisher JavaScript. Interactive embeds do not load; external badges can show their linked text instead. Use the variant picker to compare file sizes and estimated runtime memory at your intended context length. A smaller download is not necessarily a better model or a guarantee it will run.
+3. Choose a file, review the download method, and confirm. You can keep browsing. The collapsible bottom-right panel follows active downloads across Harness, with percentage, speed and estimated time remaining once enough bytes have arrived. A completed entry under **On device** shows the local file path.
+4. Choose **Open in chat** on the downloaded model. Harness verifies the file again, loads it on this machine and opens a new conversation with that exact model selected under **Local**. Send your message in the ordinary Harness composer. Your existing chats and default provider stay unchanged.
+
+### Choosing a download method
+
+**Auto** tries native Xet for eligible weight files and switches to HTTPS if Xet is unavailable, stalls or fails. **HTTPS** uses the ordinary Hub download endpoint and supports range resume for GGUF. **Xet** explicitly requests native reconstruction for Xet-backed weights; it does not silently switch protocols on failure. Small Git-tracked snapshot files use HTTPS in every mode. Both paths check the pinned size and hash before adding anything to the library.
+
+HTTPS needs no setup. Native Xet needs a compatible `hf-xet` Python package on the Host. To use a dedicated environment on macOS or Linux, place its interpreter at `~/.dsh-model-store/runtimes/xet/bin/python3`; the store can also discover compatible existing installations. Nothing installs automatically, and no Hugging Face account is needed. Xet stages the current file before verification, so it can need up to one extra file’s worth of disk space. For a partially downloaded GGUF, Auto prefers HTTPS range resume rather than reconstructing the whole file.
+
+### Choosing where downloads go
+
+In **Settings → Models → Download location**, enter an existing, writable absolute folder on the computer running Harness. The store creates its own `dsh-model-store` subfolder there and uses it for new files. It won’t adopt a pre-existing subfolder with that name or follow a symlink. **Use default folder** switches future downloads back without moving or erasing anything. Existing models and paused jobs stay in their original locations. Reconnect a missing external drive before starting a brand-new download so the store can check for existing copies.
+
+### Running a local chat
+
+**GGUF:** Local chat requires a current [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` on the Harness host. On macOS with Homebrew, install it once with `brew install llama.cpp`. On Linux, install it at `/usr/local/bin/llama-server` or `/usr/bin/llama-server`. Windows can browse and download, but this local backend requires Unix. The store does not install software, run publisher code, or need a provider API key.
+
+Download alone does not start inference. **Open in chat** runs one model at a time; choose **Stop** before switching models or deleting the active file. Stopping releases the runtime, not the download or conversation history. To continue a stopped conversation, load the same file again, then return to the original chat. A stopped local model does not fall back to a cloud provider.
+
+**MLX:** Requires Apple silicon and a trusted Python environment with `mlx-lm` and `tokenizers`. **Safetensors:** Uses a trusted Python environment with `torch`, `transformers`, `safetensors` and `tokenizers` for CPU inference. Use **Check runtimes** to check available installations. To supply an environment, place its interpreter at `~/.dsh-model-store/runtimes/mlx/bin/python3` or `~/.dsh-model-store/runtimes/safetensors/bin/python3`. Nothing is installed automatically. Chat requires a compatible architecture and fast tokenizer. A `.safetensors` suffix alone is not enough. MLX weights also use that container; the store distinguishes MLX layouts from Transformers layouts.
+
+**Qwen4:** The official [35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) tensor snapshots are download-only on the tested runtimes. Their reviewed revisions link to a pinned [community GGUF conversion](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/tree/beca70cfdea28322e3ed11e224848936fb0ccfc6). Inspect the sizes before downloading; even the smallest standalone weight exceeds the planning budget on a 24 GiB Mac. A small `qwen4exp` fixture exercised native token evaluation, not full 35B chat. The plugin does not install publisher tokenizer code.
+
+**Run settings:** Set context length, maximum reply tokens, temperature, top-p and top-k for the selected model. GGUF also exposes GPU layers and CPU threads. You can launch with a one-time override, save settings for that library entry, or reset them. Stop the running model before applying a different load configuration.
+
+**Temporary chat** is separate from the normal saved Harness chat. Messages are not written to Harness session history; closing the store chat clears them. See [privacy, sidebar Browser and workspace Files](docs/chat-capabilities.md) for the boundaries.
+
+### What can I do with a downloaded model?
+
+**On device** separates host RAM, free disk space, and runtime readiness. The actions on a downloaded model come from its local metadata, not just the publisher’s tags. The runtime still verifies compatibility at load.
+
+| Model | Action |
+| --- | --- |
+| Supported GGUF, MLX and Transformers text models | Start a saved or temporary text chat. Use an instruction-tuned model for conversation. |
+| Supported LLaVA Safetensors (CLIP + Llama) | In a saved native chat, attach one PNG, JPEG or WebP per request (up to 1 MiB and 4 megapixels). The answer is text. |
+| Pooled embedding GGUF | Enter text in On device to compute a vector locally with `llama-embedding` (512-token context). |
+| Supported single-file Whisper Safetensors | Select a 16 kHz mono PCM16 WAV up to 30 seconds and choose Transcribe. No microphone access is needed. |
+
+Structured reasoning is displayed separately only if the backend returns it. Video input, audio synthesis, arbitrary model tools, image generation and video generation are not available. Downloaded weights never select a cloud fallback.
+
+**Memory protection** is under **On device → Local runtime**. Choose **Strict** to keep more memory free and stop sooner under pressure, **Balanced** (default) for the usual checks, or **Advisory** to try a load even when the estimate exceeds available RAM. Advisory can cause heavy swapping or make your machine unresponsive. All levels retain critical-pressure stops, file verification and disk checks. The choice is saved on the host and applies to the next local run, not a worker already running. No level is a hard OS memory cap.
+
+**Downloading is separate from running.** You can download a verified variant even when its estimated memory exceeds your RAM. Turn off **Likely fits only** if you enabled that filter. You still need enough free disk. Snapshots marked **Download only** can be stored and copied, but the store cannot run them.
 
 ## Manage the local library
 
-- **Keep a transfer for later:** pause it. Resume uses the existing partial file if the Hub supports a range request. An interrupted transfer never counts as an installed model.
-- **Abandon a transfer:** discard it instead. Review the selected file and confirm to stop the transfer and remove its saved partial bytes.
+- **Keep a transfer for later:** pause it. For GGUF, resume uses the existing partial file if the Hub supports a range request. Snapshot resume reuses verified whole files and restarts an interrupted file. An interrupted transfer never counts as an installed model.
+- **Abandon a transfer:** choose **Cancel download** in the progress panel, or discard an incomplete transfer from **On device**. Confirmation stops the writer and removes that transfer’s partial files; no second cleanup step is needed. Cancel cannot delete a completed model.
 - **Reclaim space:** in the library, choose a downloaded model and confirm deletion. This permanently removes that local copy, not the Hugging Face repository, a different variant or files managed by another application. Download it again if you change your mind.
 - **Use a file elsewhere:** copy its path into your inference runtime. The path is on the Harness host, not necessarily the device showing this page.
 
@@ -32,9 +73,9 @@ To upgrade, finish or pause any active transfers, then ask Harness to remove the
 
 ## What to expect
 
-- **Memory estimates are planning aids.** The store estimates weights and runtime memory for one model, not throughput or compatibility. Available memory changes as other apps run. A discrete GPU's VRAM is not interchangeable with system RAM. When the cache layout is unknown, a size-based estimate can qualify as likely only with substantial room left over. These estimates are marked provisional. A fit label is not a promise that the runtime supports the model or its requested context.
-- **Public standalone GGUF weights only.** Complete multi-part GGUF variants are shown with their combined size and memory estimate, but must be obtained from the Hub. The store does not download shards, private or gated files, MLX directories, adapters or projector companions. Check the model card and its license before use.
-- **Data stays on the Host.** Searches and model/file requests go to Hugging Face and its file CDN. Model files are stored under `~/.dsh-model-store/models` on the computer running Harness, which can be different from the computer running your browser. Disabling the plugin does not delete those files.
-- **Downloads pin a revision.** A partial download is not a completed model. Downloads are checked against the Hub's SHA-256 before they enter the library. This detects corruption; it is not an endorsement of the publisher.
+- **Memory estimates are planning aids.** The store estimates weights and runtime memory for one model, not throughput or compatibility. Available memory changes as other apps run. A discrete GPU's VRAM is not interchangeable with system RAM. For supported GGUF architectures, the estimate uses the requested context, one slot, and FP16 keys and values. LFM3 estimates account separately for full attention, sliding attention and fixed convolution state. If the cache layout is unknown, the store shows no numeric cache or total and does not mark it as likely to fit. File size and the runtime overhead estimate are shown separately. A fit label is not a promise that the runtime supports the model or its requested context.
+- **Public model repositories only.** Complete multi-part GGUF variants are shown with their combined size and memory estimate, but must be obtained from the Hub. MLX and Safetensors use complete root-level, pinned snapshots: configuration, tokenizer assets and verified standalone or indexed weights. Private/gated models, nested layouts and adapters are not supported. An execution copy temporarily needs additional disk space about the size of the snapshot. Check the model card and its license before use.
+- **Data stays on the Host.** Searches and model/file requests go to Hugging Face and its file CDN. Daily plugin update checks go to GitHub. By default, GGUF files and tensor snapshots are stored under `~/.dsh-model-store/models` and `~/.dsh-model-store/snapshots` respectively on the computer running Harness, which can be different from the computer running your browser. Disabling the plugin does not delete those files.
+- **Downloads pin a revision.** A partial download is not a completed model. Weights are checked against the Hub's SHA-256 and snapshot sidecars against their pinned LFS or Git object ID before they enter the library. This detects corruption; it is not an endorsement of the publisher.
 
 [Design sources: LM Studio, Unsloth and Hugging Face](docs/research.md).

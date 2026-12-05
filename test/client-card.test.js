@@ -28,13 +28,13 @@ test('README preserves structure while excluding front matter', () => {
 })
 
 test('card content never creates raw HTML or image requests before opt-in', () => {
-  const text='<div><a href="https://example.org"><img src="https://github.com/a/b/raw/main/i.png" width="500" onload="example" alt="Diagram"></a></div>\n\n![other](https://unknown.example/a.png)\n\n[bad](javascript:example)\n\n<iframe src="https://example.org"></iframe>'
+  const text='<div><a href="https://example.org"><img src="assets/i.png" width="500" onload="example" alt="Diagram"></a></div>\n\n![other](https://unknown.example/a.png)\n\n[bad](javascript:example)\n\n<iframe src="https://example.org"></iframe>'
   assert.equal(parseText(text).imageCount,1)
   assert(!elements(parseText(text).blocks).some(x=>x.tag==='img'))
   const got=elements(parseText(text,true).blocks)
   assert(!got.some(x=>['iframe','script','a'].includes(x.tag)))
   const imgs=got.filter(x=>x.tag==='img')
   assert.equal(imgs.length,1)
-  assert.deepEqual(Object.keys(imgs[0].props).sort(),['alt','key','loading','referrerPolicy','src'])
+  assert.deepEqual(Object.keys(imgs[0].props).sort(),['alt','crossOrigin','key','loading','referrerPolicy','src'])
   assert.equal(imgs[0].props.alt,'Diagram')
 })

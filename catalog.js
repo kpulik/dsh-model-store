@@ -1,4 +1,8 @@
+import {generationOnly} from './format-catalog.js';
 import os from 'node:os';
+import {estimateHybridCache} from './kv-estimate.js';
+import {ggufCacheConfig} from './gguf-cache-config.js';
+import {discovery, snapshotPlan, contextLength} from './format-catalog.js';
 
 const hub = 'https://huggingface.co';
 const GiB = 2 ** 30;
@@ -41,7 +45,7 @@ async function json(path, limit = 4 * 1024 * 1024) {
 
 export {search} from './hub-browser.js';
 
-const dimensions = {num_hidden_layers:1024, num_attention_heads:1024, hidden_size:131072, num_key_value_heads:1024, head_dim:2048,max_position_embeddings:2**24};
+const dimensions = {num_hidden_layers:1024, num_attention_heads:1024, hidden_size:131072, num_key_value_heads:1024, head_dim:2048,sliding_window:2**24,conv_L_cache:65536,max_position_embeddings:2**24};
 // Hub's GGUF summary is repository-level, not a promise about every file. Use
 // only architecture/context hints, never its representative totalFileSize as weights.
 function ggufHints(g) {
@@ -55,21 +59,29 @@ function cleanConfig(value) {
   const out = {};
   for (const [k, max] of Object.entries(dimensions)) if (positive(c?.[k]) && c[k] <= max) out[k] = c[k];
   if (typeof c?.model_type === 'string' && /^[\w-]{1,64}$/.test(c.model_type)) out.model_type = c.model_type;
+  // Retain bounded schedules. Never flatten mixed attention into a dense model.
+  if (Array.isArray(c?.layer_types)) out.layer_types = c.layer_types.length <= 1024 && c.layer_types.every(v=>typeof v==='string' && /^[a-z_]{1,40}$/.test(v)) ? c.layer_types.slice() : [];
   return out;
 }
 
-export async function details(repo) {
+export async function details(repo, revision) {
   if (!validRepo(repo)) throw new Error('Expected a Hugging Face owner/model ID.');
-  const d = await json(`/api/models/${repo}?blobs=true`);
+  if(revision!==undefined && (typeof revision!=='string'||!/^[a-f0-9]{40}$/.test(revision)))throw Error('Expected an immutable model revision.');
+  const d = await json(`/api/models/${repo}${revision?'/revision/'+revision:''}?blobs=true`);
+  if(revision && d?.sha!==revision)throw Error('Unexpected model revision.');
   if (!validRepo(d?.id) || d.id.toLowerCase() !== repo.toLowerCase() || typeof d.sha !== 'string' || !/^[a-f0-9]{40}$/.test(d.sha) || !Array.isArray(d.siblings)) throw new Error('Invalid model revision or file listing.');
   if (d.private || d.gated || d.disabled) throw new Error('Only public, ungated repositories are supported.');
+  if(generationOnly(d))throw Error('Image and video generation models are not supported.');
   const files = d.siblings.filter(f => safeFile(f?.rfilename) && trustedLfs(f)).map(f => ({name:f.rfilename, size:f.size, sha256:f.lfs.sha256})).sort((a,b) => a.size-b.size || a.name.localeCompare(b.name));
   const sharded = groupShards(d.siblings);
+  const info=discovery(d), snapshots=snapshotPlan(d.id,d.sha,d.siblings,info);
+  if((files.length || sharded.length) && !info.formats.includes('gguf'))info.formats.push('gguf');
+  for(const s of snapshots)if(!info.formats.includes(s.format))info.formats.push(s.format);
   let config = cleanConfig(d.config);
   const base = Array.isArray(d.cardData?.base_model) ? (d.cardData.base_model.length === 1 && d.cardData.base_model[0]) : d.cardData?.base_model;
   const paths = [d.siblings.some(f => f?.rfilename === 'config.json') && `${repo}/raw/${d.sha}/config.json`, validRepo(base) && `${base}/raw/main/config.json`];
   for (const path of paths) {
-    if ((!files.length && !sharded.length) || !path || (config.model_type && config.num_hidden_layers && config.num_attention_heads && config.num_key_value_heads && (config.head_dim || config.hidden_size))) continue;
+    if ((!files.length && !sharded.length && !snapshots.length) || !path || (config.model_type && config.num_hidden_layers && config.num_attention_heads && config.num_key_value_heads && (config.head_dim || config.hidden_size))) continue;
     // Base-model metadata is an optional hint, never an artifact download authority.
     try {
       const hint = cleanConfig(await json(`/${path}`, 256 * 1024));
@@ -77,7 +89,8 @@ export async function details(repo) {
     } catch { /* Missing/gated/malformed configs do not prevent downloading. */ }
   }
   config = {...ggufHints(d.gguf), ...config};
-  return {repo:d.id, revision:d.sha, files, sharded, config};
+  const context=contextLength(config);if(context)info.contextLength=context;
+  return {repo:d.id, revision:d.sha, files, sharded, config,...info,snapshots};
 }
 
 export function hardware() {
@@ -85,27 +98,35 @@ export function hardware() {
   return {platform, arch, cpu:os.cpus()[0]?.model || arch, totalBytes:os.totalmem(), freeBytes:os.freemem(), unified:platform === 'darwin' && arch === 'arm64'};
 }
 
+export function fitLabel(bytes,weights,total){
+  const budgetBytes = positive(total) ? Math.floor(Math.max(0,total - Math.max(2 * GiB,total * 0.2))) : null;
+  const label = budgetBytes===null?'Uncertain':(bytes??weights)>budgetBytes?'Exceeds budget':bytes===null?'Uncertain':bytes>budgetBytes*0.8?'Tight fit':'Likely fits';
+  return {budgetBytes,label};
+}
+
 export function estimate(file, config, machine, context = 4096) {
   if (!positive(file?.size) || !positive(context) || context > 2 ** 20) throw new Error('Invalid file size or context length.');
   const c = cleanConfig(config);
   const width = c.head_dim || c.hidden_size / c.num_attention_heads;
-  // Only model common uniform-attention layouts; never assume an unknown model uses GQA.
-  const known = /^(?:llama|mistral|qwen2|qwen3|smollm3)$/.test(c.model_type) && positive(width) && width <= 2048 && c.num_hidden_layers && c.num_key_value_heads && c.num_key_value_heads <= c.num_attention_heads;
-  // For missing/hybrid layouts this is a planning allowance, NOT a KV formula or
-  // upper bound. Only offer a provisional positive result with substantial slack.
+  const gguf = !file.format || file.format==='gguf';
+  // Llama.cpp's sliding cache and recurrent state allocation differ from tensor backends.
+  const hybrid = gguf ? estimateHybridCache(c,context) : null;
+  const uniform = /^(?:llama|mistral|qwen2|qwen3|smollm3)$/.test(c.model_type) && !c.sliding_window &&
+    (!c.layer_types || (c.layer_types.length===c.num_hidden_layers && c.layer_types.every(t=>t==='full_attention'))) &&
+    positive(width) && width <= 2048 && c.num_hidden_layers && c.num_key_value_heads && c.num_key_value_heads <= c.num_attention_heads;
   const base = Math.ceil(file.size * 1.08 + 0.5 * GiB);
-  const cache = known ? 4 * context * c.num_hidden_layers * c.num_key_value_heads * width : Math.ceil(Math.max(0.25 * GiB, file.size * 0.25) * context / 4096);
-  const bytes = base + cache;
-  const total = machine?.totalBytes;
-  const budgetBytes = positive(total) ? Math.floor(Math.max(0,total - Math.max(2 * GiB,total * 0.2))) : null;
+  const cache = hybrid?.bytes ?? (uniform ? 4 * (gguf?Math.ceil(context/256)*256:context) * c.num_hidden_layers * c.num_key_value_heads * width : null);
+  const bytes = cache===null ? null : base + cache;
+  const {budgetBytes,label}=fitLabel(bytes,file.size,machine?.totalBytes);
   const overContext = c.max_position_embeddings && context > c.max_position_embeddings;
-  let label = 'Uncertain';
-  if (budgetBytes !== null) {
-    if ((known ? bytes : base) > budgetBytes) label = 'Exceeds budget';
-    else if (known) label = bytes > budgetBytes * 0.8 ? 'Tight fit' : 'Likely fits';
-    else if (bytes <= budgetBytes * 0.6 && context <= 32768) label = 'Likely fits';
-  }
-  const method = known ? `Single sequence, FP16 KV cache at ${context} tokens` : `Provisional, size-based: ${c.model_type || 'unknown'} cache layout not modeled; includes a rough context allowance at ${context} tokens, not a calculated KV cache`;
-  const note = `${method}; includes approximate runtime overhead. ${machine?.unified ? 'Unified memory' : 'System RAM only, not GPU VRAM'}. Reserves 20% (at least 2 GiB) for OS/apps; current memory pressure may change fit.${overContext ? ` Requested context exceeds the reported ${c.max_position_embeddings}-token model context; fit is memory only.` : ''}`;
-  return {bytes,label,note,basis:known ? 'architecture' : 'size',provisional:!known,budgetBytes,context};
+  const method = hybrid ? `FP16 KV cache: ${hybrid.fullLayers} full and ${hybrid.slidingLayers} sliding attention layers, plus state for ${hybrid.convLayers} short-convolution layers` : uniform ? 'FP16 key and value cache, uniform attention' : 'Unknown cache allocation: missing or unsupported architecture metadata. Weight size does not determine cache size';
+  const note = `${method}. ${context} tokens, one slot. Runtime overhead is approximate. ${machine?.unified ? 'Unified memory' : 'System RAM only, not GPU VRAM'}. Reserves 20% (at least 2 GiB) for OS/apps; current memory pressure may change fit.${overContext ? ` Requested context exceeds the reported ${c.max_position_embeddings}-token model context; fit is memory only.` : ''}`;
+  return {bytes,label,note,breakdown:{weights:file.size,runtimeOverhead:base-file.size,contextAllowance:cache},...(hybrid&&{cacheDetails:hybrid}),basis:bytes===null?'unknown':'architecture',provisional:bytes===null,budgetBytes,context,slots:1};
+}
+
+// Only the selected GGUF (or shortest downloadable candidate during fit search)
+// needs a header probe. Do not share another quantization's physical layer map.
+export async function estimateGGUF(entry,file,machine,context=4096){
+  const config=await ggufCacheConfig({repo:entry.repo,revision:entry.revision,name:file.name,size:file.size});
+  return estimate(file,config ?? (entry.config.model_type==='lfm3'?{}:entry.config),machine,context);
 }

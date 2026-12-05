@@ -1,7 +1,10 @@
+import {transportMode,transportResponse} from './transport.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as C } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
+import {ggufActions} from './gguf-actions.js'
+import {parseGGUFCacheConfig} from './gguf-cache-config.js'
 
 const digest = (x) => createHash('sha256').update(x).digest('hex')
 const nofollow = C.O_NOFOLLOW || 0
@@ -9,15 +12,15 @@ const absence = (err) => { if (err.code !== 'ENOENT') throw err; return null }
 const stat = (p) => fs.lstat(p).catch(absence)
 const encode = (s) => s.split('/').map(encodeURIComponent).join('/')
 
-function descriptor({ repo, revision, name, size, sha256 }) {
+function descriptor({ repo, revision, name, size, sha256, transport }) {
   if (typeof repo !== 'string' || repo.length > 200 || !/^[\w-][\w.-]*(?:\/[\w-][\w.-]*)?$/.test(repo)) throw Error('Invalid repository ID')
   if (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision)) throw Error('Expected a pinned commit SHA')
   if (typeof name !== 'string' || name.length > 1024 || !/\.gguf$/i.test(name) || name.split('/').some(s => !s || s === '.' || s === '..' || /[\\:\x00-\x1f\x7f]/.test(s))) throw Error('Invalid GGUF file path')
   if (!Number.isSafeInteger(size) || size <= 0 || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw Error('Expected LFS size and SHA-256')
-  return { repo, revision, name, size, sha256 }
+  return { repo, revision, name, size, sha256, transport:transportMode(transport) }
 }
 const key = (d) => digest(JSON.stringify([d.repo, d.revision, d.name]))
-const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, part, error }) => ({ id, repo, revision, name, size, sha256, received, status, path, removePath: status === 'completed' ? path : part, error })
+const snapshot = ({ id, repo, revision, name, size, sha256, received, status, path, part, error, operations, cacheConfig, transport, activeTransport, xetReceived }) => ({ transport,...(cacheConfig&&{cacheConfig:structuredClone(cacheConfig)}), ...(status==='downloading'&&activeTransport&&{activeTransport}), ...(operations&&{operations}), id, repo, revision, name, size, sha256, received:status==='downloading'&&activeTransport==='xet'?(xetReceived??0):received, status, path, removePath: status === 'completed' ? path : part, error })
 const locate = (root, d) => {
   const id = key(d), dir = path.join(root, id)
   // Never use a Hub path component as a directory or a writable host filename.
@@ -80,9 +83,15 @@ async function fetchWeights(job, request, headers, signal) {
   throw Error('Too many Hub redirects')
 }
 
+async function actionsFor(j){
+  let fd;try{fd=await safeFile(j.path,C.O_RDONLY);if(stamp(await fd.stat({bigint:true}))!==j.verified)return;
+    const prefix=Buffer.alloc(Math.min(j.size,128*1024));const {bytesRead}=await fd.read(prefix,0,prefix.length,0);const header=prefix.subarray(0,bytesRead);j.cacheConfig=parseGGUFCacheConfig(header);return ggufActions(header);
+  }catch{/* Leave unsupported/unreadable metadata unclassified. */}finally{await fd?.close();}
+}
 export class Downloads {
   // Optional dependencies are only for deterministic, offline tests.
-  constructor(root, { request = fetch, space = fs.statfs } = {}) {
+  constructor(root, { request = fetch, space = fs.statfs, guardRoot } = {}) {
+    this.guardRoot=guardRoot
     this.root = path.resolve(root); this.request = request; this.space = space
     this.jobs = new Map(); this.closed = false
   }
@@ -103,11 +112,11 @@ export class Downloads {
           const s = await fd.stat({ bigint: true }); if (s.size > 8192n) continue
           receipt = stamp(s); data = JSON.parse(await fd.readFile('utf8'))
         } finally { await fd.close() }
-        const d = descriptor(data), j = { ...d, ...locate(this.root, d), receipt, verified: data.verified, partial: data.partial, error: null }
+        const d = descriptor({transport:'https',...data}), j = { ...d, ...locate(this.root, d), receipt, verified: data.verified, partial: data.partial, error: null }
         if (j.id !== entry.name) continue
         const final = await fs.lstat(j.path, { bigint: true }).catch(absence), part = await stat(j.part)
         if (final?.isFile() && final.size === BigInt(j.size) && data.verified === stamp(final)) {
-          j.status = 'completed'; j.received = j.size
+          j.operations=await actionsFor(j);j.status = 'completed'; j.received = j.size
         } else {
           j.status = 'paused'; j.received = part?.isFile() ? part.size : 0
         }
@@ -116,6 +125,41 @@ export class Downloads {
     }
   }
   async list() { await this.init(); return [...this.jobs.values()].map(snapshot) }
+  // Host-only lease: pass fd to the child, never reopen path after verification.
+  // The consumer owns close(), including when child startup fails.
+  async verifiedArtifact(id, signal = new AbortController().signal) {
+    await this.init()
+    const j = this.jobs.get(id)
+    const eligible = () => {
+      signal.throwIfAborted()
+      if (this.closed || !j || j.status !== 'completed' || j.removing || j !== this.jobs.get(id)) throw Error('Expected a completed library model')
+    }
+    eligible()
+    const loc = locate(this.root, j)
+    if (id !== loc.id || loc.path !== j.path) throw Error('Invalid model identity')
+    const checkTree = async () => {
+      const [root, dir, receipt, file] = await Promise.all([this.root,loc.dir,loc.meta,loc.path].map(bigStat))
+      if (!root?.isDirectory() || !dir?.isDirectory()) throw Error('Unsafe library directory')
+      if (!receipt?.isFile() || receipt.nlink !== 1n || stamp(receipt) !== j.receipt) throw Error('Model receipt changed')
+      if (!file?.isFile() || file.size !== BigInt(j.size) || file.nlink !== 1n || stamp(file) !== j.verified) throw Error('Model file is missing, unsafe, or changed')
+      return `${inode(root)}/${inode(dir)}`
+    }
+    const tree = await checkTree()
+    const handle = await safeFile(loc.path, C.O_RDONLY)
+    try {
+      const before = await handle.stat({ bigint: true })
+      if (stamp(before) !== j.verified || before.nlink !== 1n) throw Error('Opened model changed')
+      const hash = createHash('sha256')
+      await hashPrefix(handle, j.size, hash, signal)
+      if (hash.digest('hex') !== j.sha256) throw Error('Model SHA-256 verification failed')
+      const magic = Buffer.alloc(4)
+      if ((await handle.read(magic,0,4,0)).bytesRead !== 4 || !magic.equals(Buffer.from('GGUF'))) throw Error('Not a GGUF artifact')
+      const after = await handle.stat({ bigint: true })
+      if (stamp(after) !== j.verified || after.ctimeNs !== before.ctimeNs || after.nlink !== 1n || tree !== await checkTree()) throw Error('Model changed during verification')
+      eligible()
+      return {...descriptor(j), id, path:loc.path, fd:handle.fd, close:() => handle.close()}
+    } catch (e) { await handle.close(); throw e }
+  }
   async start(input) {
     const d = descriptor(input)
     await this.init()
@@ -126,6 +170,7 @@ export class Downloads {
     if (j && (j.size !== d.size || j.sha256 !== d.sha256)) throw Error('Conflicting metadata at pinned revision')
     if (j?.task || j?.status === 'completed') return snapshot(j)
     if (!j) { j = { ...d, ...locations, received: 0 }; this.jobs.set(j.id, j) }
+    j.transport=d.transport;delete j.activeTransport
     j.status = 'downloading'; j.error = null; j.ctrl = new AbortController()
     j.task = this.run(j, j.ctrl.signal).catch(e => {
       j.status = j.ctrl.signal.aborted ? 'paused' : 'error'
@@ -138,6 +183,8 @@ export class Downloads {
     if (!j) throw Error('Unknown download')
     j.ctrl?.abort(); await j.task; return snapshot(j)
   }
+  // Bind cancellation to an incomplete transfer. Never upgrade it to model deletion.
+  cancel(id) { return this.remove(id, 'transfer') }
   async remove(id, kind) {
     if (kind !== 'model' && kind !== 'transfer') throw Error('Expected removal kind: model or transfer')
     await this.init()
@@ -191,8 +238,7 @@ export class Downloads {
   async run(j, signal) {
     await checkSource(j, this.request, signal)
     signal.throwIfAborted()
-    await ensureDir(this.root)
-    await ensureDir(j.dir)
+    if(this.guardRoot){await this.guardRoot(this.root);await fs.mkdir(j.dir,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});if(!(await fs.lstat(j.dir)).isDirectory())throw Error('Unsafe download directory');}else{await ensureDir(this.root);await ensureDir(j.dir);}
     if (await stat(j.path)) throw Error('Destination already exists; not overwriting')
     const prev = await bigStat(j.part)
     if (prev && j.receipt && !j.partial && !j.verified) throw Error(`Untracked legacy partial. Move it aside before retrying: ${j.part}`)
@@ -214,7 +260,7 @@ export class Downloads {
       if (offset < j.size) {
         const headers = { 'accept-encoding': 'identity' }
         if (offset) headers.range = `bytes=${offset}-`
-        const r = await fetchWeights(j, this.request, headers, signal)
+        const r = await transportResponse({file:j,mode:j.transport,request:this.request,signal,range:!!offset,onSelected:v=>{j.activeTransport=v;j.xetReceived=0;},onProgress:n=>j.xetReceived=n,https:()=>fetchWeights(j,this.request,headers,signal)})
         try {
           if (r.status === 206) {
             if (r.headers.get('content-range') !== `bytes ${offset}-${j.size - 1}/${j.size}`) throw Error('Invalid Content-Range from Hub')
@@ -235,7 +281,7 @@ export class Downloads {
             }
             hash.update(chunk)
           }
-        } finally { await r.body?.cancel().catch(() => {}) }
+        } finally { if(r.closeTransport)await r.closeTransport();else await r.body?.cancel().catch(() => {}) }
       } else { await hashPrefix(fd, offset, hash, signal) }
       if (j.received !== j.size) throw Error('Interrupted: incomplete download; retry to resume')
       if (hash.digest('hex') !== j.sha256) {
@@ -249,7 +295,7 @@ export class Downloads {
     // Atomic no-clobber publication; even a concurrent unexpected destination is preserved.
     await fs.link(j.part, j.path)
     j.status = 'completed'
-    await fs.unlink(j.part).catch(() => {})
+    await fs.unlink(j.part).catch(() => {});j.operations=await actionsFor(j)
   }
 }
 

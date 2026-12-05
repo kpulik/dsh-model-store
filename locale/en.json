@@ -1,1 +1,1 @@
-{"meta":{"title":"Model store","description":"Find public GGUF models, compare memory estimates and manage verified downloads. Pause transfers or remove files from the local library without changing your chat provider."}}
+{"meta":{"title":"Model store","description":"Find GGUF, MLX and Safetensors models, and run compatible chat, image understanding, embeddings or transcription locally with memory protection."}}

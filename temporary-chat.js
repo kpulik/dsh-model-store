@@ -1,0 +1,11 @@
+import {randomBytes} from 'node:crypto';
+// No session IDs, prompt logs, title generation or saves. Holds only revocable load tokens.
+export class TemporaryChats {
+  constructor(runtime,complete){this.runtime=runtime;this.complete=complete;this.tokens=new Map();}
+  open(id){const key=this.runtime.connection(id).apiKey;this.prune();if(this.tokens.size>=16)throw Error('Close a temporary chat first.');const token=randomBytes(24).toString('hex');this.tokens.set(token,{id,key,seen:Date.now()});return {id,token};}
+  prune(){for(const [token,s] of this.tokens){let active=false;try{active=this.runtime.connection(s.id).apiKey===s.key;}catch{}if(!active||Date.now()-s.seen>30*60*1000)this.end(s.id,token);}}
+  end(id,token){const s=this.tokens.get(token);if(s?.id===id){this.tokens.delete(token);s.active?.abort();}return {closed:true};}
+  close(){for(const [token,s] of this.tokens)this.end(s.id,token);}
+  async readPage(id,token,url,reader){this.prune();const s=this.tokens.get(token);if(!s||s.id!==id)throw Error('Temporary chat expired.');if(s.active)throw Error('Wait for the current request.');const ctrl=new AbortController();s.active=ctrl;s.seen=Date.now();try{const page=await reader(url,ctrl.signal);ctrl.signal.throwIfAborted();return page;}finally{delete s.active;}}
+  async turn(id,token,messages){this.prune();const s=this.tokens.get(token);if(!s||s.id!==id)throw Error('Temporary chat expired. Open a new one.');if(s.active)throw Error('A reply is already in progress.');if(!Array.isArray(messages)||!messages.length||messages.length>63||messages.length%2===0)throw Error('Invalid temporary conversation.');let bytes=0;for(const [i,m] of messages.entries()){if(!m||m.role!==(i%2?'assistant':'user')||typeof m.content!=='string'||!m.content.trim()||Object.keys(m).some(k=>!['role','content'].includes(k)))throw Error('Temporary chat accepts alternating text messages only.');bytes+=Buffer.byteLength(m.content);if(bytes>256*1024)throw Error('Temporary conversation is too long.');}const ctrl=new AbortController();s.active=ctrl;s.seen=Date.now();try{const text=await this.complete(this.runtime,id,messages,ctrl.signal);ctrl.signal.throwIfAborted();return {text};}finally{delete s.active;}}
+}

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import os from 'node:os'
+import { fstatSync, readSync } from 'node:fs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Downloads } from '../downloads.js'
@@ -49,6 +50,43 @@ test('deduplicates, publishes verified bytes, restores without network', async t
   assert.deepEqual(await fs.readFile(done.path), body); assert.equal(calls, 1)
   await a.close(); const b = open(() => assert.fail('unexpected network'))
   assert.deepEqual(await b.list(), [done]); assert.deepEqual(await b.start(src), done)
+})
+
+test('restored artifact is rehashed and leased by descriptor, not a mutable pathname', async t => {
+  const { open, root } = await setup(t)
+  const a = open(hub(() => new Response(body))); await a.start(src)
+  const j = await wait(a,j=>j.status === 'completed'); await a.close()
+  const b = open(() => assert.fail('no network for execution'))
+  const lease = await b.verifiedArtifact(j.id)
+  try {
+    assert.equal(lease.id,j.id); assert.equal(lease.sha256,src.sha256)
+    const swap = path.join(root,j.id,'swap'); await fs.writeFile(swap, Buffer.alloc(body.length)); await fs.rename(swap,j.path)
+    const data = Buffer.alloc(body.length); assert.equal(readSync(lease.fd,data,0,data.length,0),data.length); assert.deepEqual(data,body)
+    await assert.rejects(b.verifiedArtifact(j.id),/changed/)
+  } finally { await lease.close() }
+  assert.throws(()=>fstatSync(lease.fd),{code:'EBADF'})
+})
+
+test('restored intact file stamps do not substitute for a content hash', async t => {
+  const { open, root } = await setup(t)
+  const a = open(hub(() => new Response(body))); await a.start(src)
+  const j = await wait(a,j=>j.status === 'completed'); await a.close()
+  const meta = path.join(root,j.id,'source.json'), receipt = JSON.parse(await fs.readFile(meta,'utf8'))
+  receipt.sha256 = 'a'.repeat(64); await fs.writeFile(meta,JSON.stringify(receipt))
+  await assert.rejects(open().verifiedArtifact(j.id),/SHA-256/)
+})
+
+for (const target of ['partial','file-link','dir-link','root-link','modified','receipt-link']) test(`execution lease rejects ${target}`, async t => {
+  const { open, root } = await setup(t)
+  const a = open(hub(() => new Response(target === 'partial' ? body.subarray(0,4) : body))); await a.start(src)
+  const j = await wait(a,j=>j.status !== 'downloading'), dir = path.join(root,j.id)
+  if (target === 'modified') await fs.writeFile(j.path, Buffer.alloc(src.size))
+  if (target === 'root-link') {
+    const nested = path.join(root,'alias'); await fs.symlink(root,nested,'dir'); await assert.rejects(new Downloads(nested).verifiedArtifact(j.id), /unsafe/i); return
+  }
+  const item = {'file-link':j.path,'dir-link':dir,'receipt-link':path.join(dir,'source.json')}[target]
+  if (item) { const moved = path.join(root,'moved'); await fs.rename(item,moved); await fs.symlink(moved,item,target === 'dir-link' ? 'dir' : 'file') }
+  await assert.rejects(a.verifiedArtifact(j.id),/unsafe|changed|completed/i)
 })
 
 test('verified receipt survives crash just before publication; rejects replaced file', async t => {

@@ -2,3 +2,17 @@
     - id: model-store
       name: dsh-model-store
       config: {}
+    - id: preset-dsh-model-store-chat
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-model-store-chat
+        name: Local chat
+        description: Private conversations with a verified local model.
+        order: 100
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful assistant. Reply to the user in plain text.
+              complete: true
+              includeRuntimeContext: false
