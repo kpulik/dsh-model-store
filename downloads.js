@@ -90,8 +90,8 @@ async function actionsFor(j){
 }
 export class Downloads {
   // Optional dependencies are only for deterministic, offline tests.
-  constructor(root, { request = fetch, space = fs.statfs, guardRoot } = {}) {
-    this.guardRoot=guardRoot
+  constructor(root, { request = fetch, space = fs.statfs, guardRoot, onPublished } = {}) {
+    this.onPublished=onPublished;this.guardRoot=guardRoot
     this.root = path.resolve(root); this.request = request; this.space = space
     this.jobs = new Map(); this.closed = false
   }
@@ -294,8 +294,8 @@ export class Downloads {
     } finally { await fd.close() }
     // Atomic no-clobber publication; even a concurrent unexpected destination is preserved.
     await fs.link(j.part, j.path)
-    j.status = 'completed'
     await fs.unlink(j.part).catch(() => {});j.operations=await actionsFor(j)
+    j.status = 'completed';this.onPublished?.()
   }
 }
 

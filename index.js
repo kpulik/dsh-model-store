@@ -4,6 +4,7 @@ import path from 'node:path';
 import * as catalog from './catalog.js';
 import * as browser from './hub-browser.js';
 import {xetStatus} from './transport.js';
+import { ModelLibrary } from './model-library.js';
 import { StorageLibrary } from './storage-library.js';
 import { ModelSettings } from './model-settings.js';
 import { MemoryProtectionSettings } from './memory-guard.js';
@@ -21,7 +22,7 @@ import { LOCAL_PROVIDER, registerLocalProvider, temporaryCompletion } from './lo
 const service = 'modelStore', pkg = 'dsh-model-store';
 const sorts = ['downloads','likes','lastModified','trending'];
 const fields = Object.freeze({ search: ['query','sort','filters'], details: ['repo','context'], card: ['repo','revision'], state: [], start: ['repo','revision','name','transport'], cancel:['id'], pause: ['id'], resume: ['id'], remove: ['id','kind'] });
-const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], localEstimate:['id','context'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], runtimeUpdates:[], checkRuntimeUpdates:[], setRuntimeAuto:['id','enabled'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
+const rpcFields = {...fields, fileEstimate:['repo','revision','name','context'], localEstimate:['id','settings'], transfers:[], updateStatus:['refresh'],applyStoreUpdate:['version','sha'], runtimeUpdates:[], checkRuntimeUpdates:[], setRuntimeAuto:['id','enabled'], setDownloadLocation:['directory'], setMemoryProtection:['level'], openLocal:['id','settings'], stopLocal:['id'], saveSettings:['id','settings'], resetSettings:['id'], checkBackends:[], localLoadStatus:[], openTemporary:['id','settings'], temporaryTurn:['id','token','messages'], endTemporary:['id','token'], readPage:['id','token','url'],embedLocal:['id','text'],transcribeLocal:['id','audio']};
 const writes = new Set(['start','cancel','pause','resume','remove']);
 const json = { mode: 'src-json' };
 const members = Object.entries(rpcFields).map(([name, keys]) => ({ kind:'method', name, signature:`${name}(${keys.join(', ')})` }));
@@ -72,7 +73,12 @@ function operations(root, downloads, local, settings, temporary, protection) {
       const d=await catalog.details(repo,revision), f=d.files.find(f=>f.name===name);if(!f)throw Error('Unknown standalone GGUF file.');
       const estimate=await catalog.estimateGGUF(d,f,machine(),context);return {estimate,...(estimate.modelContextLimit&&{contextLength:estimate.modelContextLimit})};
     },
-    async localEstimate(id,context){const j=await jobFor(id),format=j.format??'gguf',range=runSettingsFields(format,j)[0];if(!Number.isSafeInteger(context)||context<range.min||context>range.max)throw Error('Context outside local model range.');return {estimate:catalog.estimate({size:j.size,format},j.cacheConfig??j.runConfig,machine(),context)};},
+    async localEstimate(id,override){
+      const j=await jobFor(id),format=j.format??'gguf';if(j.operations&&!j.operations.includes('chat'))throw Error('This model does not have a compatible chat runtime.');
+      const cfg=validateRunSettings(format,override??await settings.get(id,format,j)??{},j),level=await protection.get();
+      try{return {admission:await local.preflight({format,size:j.size,cacheConfig:j.cacheConfig,job:j,settings:cfg,mode:'chat',level})};}
+      catch(e){if(e.admission)return {admission:e.admission};throw e;}
+    },
     async transfers(){return (await downloads.list()).filter(j=>j.status!=='completed').map(({id,name,repo,received,size,status,error,activeTransport})=>({id,name,repo,received,size,status,error,activeTransport}));},
     async state() {
       const jobs=await downloads.list(), settingsById={},settingsFieldsById={};
@@ -99,6 +105,15 @@ function operations(root, downloads, local, settings, temporary, protection) {
       if (!file) throw Error('This file is not a downloadable model at the selected revision.');
       return downloads.start({...file,repo:current.repo,revision,transport});
     },
+    localLoadStatus(){const {status,id,name}=local.state();return {status,...(id&&{id}),...(name&&{name})};},
+    async pickerList(){
+      const jobs=await downloads.list(),seen=new Set(),duplicates=new Set();for(const j of jobs){if(seen.has(j.id))duplicates.add(j.id);seen.add(j.id);}
+      return Promise.all(jobs.filter(j=>j.status==='completed'&&!duplicates.has(j.id)&&!j.storageOnly&&j.operations?.includes('chat')).map(async j=>{
+        const format=j.format??'gguf',saved=await settings.get(j.id,format,j).catch(()=>undefined);
+        return {id:j.id,name:j.name,repo:j.repo,format,operations:j.operations,contextLength:saved?.contextLength??runSettingsFields(format,j)[0].default};
+      }));
+    },
+    acquirePickerTurn(id,signal){checkId(id);return local.acquireTurn(id,async()=>{const j=await jobFor(id);if(j.storageOnly||!j.operations?.includes('chat'))throw Error('Not a local chat model.');const format=j.format??'gguf';return validateRunSettings(format,await settings.get(id,format,j)??{},j);},signal);},
     async openLocal(id,override) {return local.open(id,await effective(id,override));},
     setDownloadLocation(directory){return downloads.select(directory);},
     async setMemoryProtection(level){return memoryState(await protection.set(level));},
@@ -160,7 +175,7 @@ export function registerRuntimeMaintenance(ctx,ops,directory,local,downloads,cre
   const occupied=()=>closed||entering>0||!['idle','stopped','error'].includes(local.state().status);
   const busy=async()=>occupied()||(await downloads.list()).some(j=>!['completed','paused','error','cancelled'].includes(j.status))||occupied();
   const manager=create({directory,busy});
-  for(const key of ['start','pause','resume','cancel','remove','setDownloadLocation','checkBackends','openLocal','stopLocal','openTemporary','temporaryTurn','embedLocal','transcribeLocal']){
+  for(const key of ['start','pause','resume','cancel','remove','setDownloadLocation','checkBackends','openLocal','stopLocal','openTemporary','temporaryTurn','acquirePickerTurn','embedLocal','transcribeLocal']){
     const call=ops[key];ops[key]=async(...args)=>{entering++;try{manager.foreground?.();return await call(...args);}finally{entering--;}};
   }
   Object.assign(ops,{runtimeUpdates:()=>manager.status(),checkRuntimeUpdates:()=>manager.check(),setRuntimeAuto:(id,enabled)=>manager.setAuto(id,enabled)});
@@ -168,11 +183,11 @@ export function registerRuntimeMaintenance(ctx,ops,directory,local,downloads,cre
 }
 export const inject = ['typert','tools','sandboxPolicy','llm','sessionController']; // Optional attachments are resolved with ctx.get().
 export function apply(ctx) {
-  const root = path.join(os.homedir(),'.dsh-model-store','models'), downloads = new StorageLibrary(root), settings=new ModelSettings(path.join(path.dirname(root),'run-settings'));
+  const modelsChanged=()=>{try{Promise.resolve(ctx.emit('llm/models-updated',LOCAL_PROVIDER)).catch(()=>{});}catch{/* A catalog observer cannot roll back a verified download. */}};
+  const root = path.join(os.homedir(),'.dsh-model-store','models'), downloads = new StorageLibrary(root,(r,options)=>new ModelLibrary(r,{...options,onPublished:modelsChanged})), settings=new ModelSettings(path.join(path.dirname(root),'run-settings'));
   const protection=new MemoryProtectionSettings(path.dirname(root));
   let local;const runtime = new LocalRuntime({onChange:s=>{local?.runtimeChanged(s);return ctx.emit('llm/models-updated',LOCAL_PROVIDER);}});
-  registerLocalProvider(ctx,runtime);
-  const temporary=new TemporaryChats(runtime,temporaryCompletion);
+  const temporary=new TemporaryChats(runtime,async(r,id,messages,signal)=>{const release=await local.acquireTurn(id,null,signal);try{return await temporaryCompletion(r,id,messages,signal);}finally{release();}});
   local = new LocalControl(downloads,runtime,async id => {
     const selected = {provider:LOCAL_PROVIDER,model:id};
     await ctx.llm.resolveCallConfig(selected);
@@ -190,7 +205,9 @@ export function apply(ctx) {
   const updater=createUpdater({cacheDir:path.dirname(root),manager:()=>ctx.get('pluginManager'),busy:async()=>!['idle','stopped','error'].includes(local.state().status)||(await downloads.list()).some(j=>['queued','downloading','verifying'].includes(j.status))});
   Object.assign(ops,{updateStatus:updater.status,applyStoreUpdate:updater.applyUpdate});
   ctx.effect(()=>{const tick=()=>{if(ctx.get('pluginManager'))void updater.latest().catch(()=>{});};const first=setTimeout(tick,30000),daily=setInterval(tick,3600000);first.unref();daily.unref();return ()=>{clearTimeout(first);clearInterval(daily);updater.close();};},'check model store updates');
+  for(const key of ['remove','setDownloadLocation','saveSettings','resetSettings']){const call=ops[key];ops[key]=async(...args)=>{const result=await call(...args);modelsChanged();return result;};}
   registerRuntimeMaintenance(ctx,ops,path.dirname(root),local,downloads);
+  registerLocalProvider(ctx,runtime,{list:ops.pickerList,acquire:ops.acquirePickerTurn});
   // The Cordis tracker rebinds this.ctx to the caller, as with a native Service.
   const remote = {ctx,[Symbol.for('cordis.tracker')]:{property:'ctx',associate:service}};
   for (const method of Object.keys(rpcFields)) remote[method] = function (...args) {

@@ -42,6 +42,15 @@ test('advertises running model only; restored metadata never points at the lates
   await assert.rejects(collect(call.stream(options)), /changed/);
 });
 
+test('cold picker lists, resolves and prepares without running; only iterating sends and holds a lease', async t=>{
+  let adapter,starts=0,releases=0,connections=0;const url=await server(t,(_req,res)=>res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}]})));
+  const runtime={status:()=>({status:'stopped'}),connection:id=>{connections++;return {model:id,baseURL:url,apiKey:'test'};}};
+  registerLocalProvider({llm:{registerAdapter:(_,a)=>adapter=a}},runtime,{list:async()=>[{id:model,name:'Tiny',contextLength:8192},{id:'vectors',operations:['embed']},{id:'unfinished',status:'paused'}],acquire:async id=>{assert.equal(id,model);starts++;return ()=>releases++;}});
+  assert.deepEqual((await adapter.listModels()).map(j=>j.id),[model]);assert.equal((await adapter.resolveModel(provider,model)).context.contextWindow,8192);
+  const call=await adapter.prepareCall(provider,model),iter=call.stream(options);assert.equal(starts,0);assert.equal(connections,0);
+  await assert.rejects(collect(call.stream({...options,model:'other'})),/selection changed/);await assert.rejects(collect(call.stream({...options,signal:AbortSignal.abort()})),{name:'AbortError'});assert.equal(starts,0);
+  assert.equal((await iter.next()).value.type,'block-start');assert.equal(starts,1);assert.equal(releases,0);await iter.return();assert.equal(releases,1);
+});
 test('authenticated loopback completion converts to native text, usage and finish chunks', async t => {
   const { state, adapter } = fixture();
   let seen;

@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-store",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Find public GGUF, MLX and Safetensors models on Hugging Face, estimate memory and chat with verified local weights inside DeepSeek Harness.",
   "private": true,
   "icon": "./icon.svg",

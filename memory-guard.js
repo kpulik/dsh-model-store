@@ -76,16 +76,19 @@ export function createMemoryGuard({sample=measure,space=()=>statfs(os.tmpdir(),{
     if(!positive(size))throw Error('Memory protection requires a known verified model size');
     const cfg=validateRunSettings(format,settings,job),{contextBasis,contextBytes,bytes}=cost(format,size,cfg,cacheConfig),requiredBytes=Math.ceil(bytes*(mode==='embedding'?1.25:1));
     const basis=contextBasis==='architecture'?'modeled context cache':'provisional size-based context allowance; cache layout not modeled';
-    signal?.throwIfAborted();let s;try{s=validSample(await sample(signal));}catch{signal?.throwIfAborted();throw Error('Memory guard could not measure current host memory; model not loaded');}signal?.throwIfAborted();
-    const reserveBytes=level==='advisory'?0:reserve(s.total,level);
-    if(critical(s))throw Error('Current host memory pressure is critical or free memory is critically low; model not loaded.');
-    if(level!=='advisory'&&s.pressure!=='normal')throw Error(`Current host memory pressure is ${s.pressure}: estimated requirement ${fmt(requiredBytes)} (${basis}), ${fmt(s.available)} available, ${fmt(reserveBytes)} reserved. Close other apps before loading.`);
     if(!Number.isSafeInteger(requiredBytes))throw Error('Invalid estimated model requirement.');
-    if(level!=='advisory'&&requiredBytes>s.available-reserveBytes)throw Error(`Insufficient available memory: estimated model requirement ${fmt(requiredBytes)} (${basis}), ${fmt(s.available)} available, ${fmt(reserveBytes)} reserved. Reduce context or choose a smaller model.`);
+    const report={format,level,requiredBytes,contextBasis,contextBytes};
+    const deny=(code,error)=>{throw Object.assign(Error(error),{admission:{...report,verdict:'blocked',code,error}});};
+    signal?.throwIfAborted();let s;try{s=validSample(await sample(signal));}catch{signal?.throwIfAborted();deny('sample','Memory guard could not measure current host memory; model not loaded');}signal?.throwIfAborted();
+    const reserveBytes=level==='advisory'?0:reserve(s.total,level);
+    Object.assign(report,{reserveBytes,availableBytes:s.available,pressure:s.pressure,source:s.source});
+    if(critical(s))deny('critical','Current host memory pressure is critical or free memory is critically low; model not loaded.');
+    if(level!=='advisory'&&s.pressure!=='normal')deny('pressure',`Current host memory pressure is ${s.pressure}: estimated requirement ${fmt(requiredBytes)} (${basis}), ${fmt(s.available)} available, ${fmt(reserveBytes)} reserved. Close other apps before loading.`);
+    if(level!=='advisory'&&requiredBytes>s.available-reserveBytes)deny('headroom',`Insufficient available memory: estimated model requirement ${fmt(requiredBytes)} (${basis}), ${fmt(s.available)} available, ${fmt(reserveBytes)} reserved. Reduce context or choose a smaller model.`);
     if(format!=='gguf'){
-      const stats=await space();signal?.throwIfAborted();const free=BigInt(stats.bavail)*BigInt(stats.bsize);if(free<BigInt(size)+BigInt(512*MiB))throw Error(`Insufficient temporary disk space: ${fmt(size)} execution copy, ${fmt(Number(free))} available, 512 MiB reserved.`);
+      let free;try{const stats=await space();free=BigInt(stats.bavail)*BigInt(stats.bsize);}catch{signal?.throwIfAborted();deny('diskSample','Cannot measure temporary disk space; model not loaded.');}signal?.throwIfAborted();if(free<BigInt(size)+BigInt(512*MiB))deny('disk',`Insufficient temporary disk space: ${fmt(size)} execution copy, ${fmt(Number(free))} available, 512 MiB reserved.`);
     }
-    return {format,requiredBytes,contextBasis,contextBytes,reserveBytes,availableBytes:s.available,source:s.source};
+    return {...report,verdict:'allowed'};
   }
   function startMemoryMonitor(onUnsafe,level='balanced'){
     checked(level);

@@ -60,7 +60,7 @@ function complete(connection, body, signal) {
   });
 }
 
-async function* dispatch(runtime, lease, options, attachments) {
+async function* dispatch(runtime, lease, options, attachments, preparedMessages) {
   const { signal, model, provider } = options;
   signal?.throwIfAborted();
   const current = localConnection(runtime, provider, model);
@@ -68,7 +68,7 @@ async function* dispatch(runtime, lease, options, attachments) {
     throw new Error('Managed Local runtime changed; retry the turn.');
   }
   const response = await complete(current, {
-    model, messages: await messagesFor(options,attachments), stream: false,
+    model, messages: preparedMessages??await messagesFor(options,attachments), stream: false,
     max_tokens: options.maxTokens, temperature: options.temperature, stop: options.stop,
   }, signal);
   const choice = response?.choices?.[0];
@@ -96,9 +96,11 @@ export async function temporaryCompletion(runtime, id, messages, signal) {
   return text;
 }
 
-export function registerLocalProvider(ctx, runtime) {
+export function registerLocalProvider(ctx, runtime, library) {
   // Structural implementation of the installed LlmAdapter. Registration is fiber-owned.
   const imgs=s=>s.status==='running'&&s.imageInput&&ctx.get?.('attachments');
+  const localRows=async()=> (await library.list()).filter(j=>j.id&&(!j.status||j.status==='completed')&&(!j.operations||j.operations.includes('chat')));
+  const describe=(j,s)=>({provider:LOCAL_PROVIDER,id:j.id,name:j.name||j.id,...j.repo&&{description:j.repo},inputModalities:s.id===j.id&&imgs(s)?['text','image']:['text']});
   const adapter = {
     providerInfo: () => ({ id: LOCAL_PROVIDER, name: 'Local' }),
     providerRetryPolicy: () => undefined,
@@ -106,16 +108,27 @@ export function registerLocalProvider(ctx, runtime) {
     imageRequestTarget: (_provider, _model, image) => ({ width: image.width, height: image.height, maxBytes: image.bytes }),
     async listModels() {
       const s = runtime.status();
+      if(library)return (await localRows()).map(j=>describe(j,s));
       return s.status === 'running' ? [{ provider: LOCAL_PROVIDER, id: s.id, name: s.name, inputModalities: imgs(s) ? ['text','image'] : ['text'] }] : [];
     },
     async resolveModel(provider, id, signal) {
       signal?.throwIfAborted();
       // Metadata lookup on restoration must work even when stopped. Only dispatch requires a live lease.
       const s = runtime.status();
+      if(library){if(provider!==LOCAL_PROVIDER||!id)throw Error('Invalid local model selection.');const row=(await localRows()).find(j=>j.id===id);signal?.throwIfAborted();return {...describe(row??{id},s),context:{contextWindow:(s.id===id&&s.settings?.contextLength)||row?.contextLength||4096}};}
       return { provider, id, name: s.id === id ? s.name : id, inputModalities: imgs(s)&&s.id===id ? ['text','image'] : ['text'], context: { contextWindow: (s.id === id && s.settings?.contextLength) || 4096 } };
     },
     async prepareCall(provider, id, signal) {
       const info = await this.resolveModel(provider, id, signal);
+      if(library)return {model:info,async *stream(options){
+        if(options.provider!==provider||options.model!==id)throw Error('Prepared local model selection changed.');
+        const sendSignal=signal&&options.signal?AbortSignal.any([signal,options.signal]):options.signal??signal;
+        sendSignal?.throwIfAborted();const call={...options,signal:sendSignal};
+        const messages=await messagesFor(call,info.inputModalities.includes('image')?imgs(runtime.status()):undefined);
+        if(!messages.length)throw Error('No local chat messages.');sendSignal?.throwIfAborted();
+        const release=await library.acquire(id,sendSignal);
+        try{sendSignal?.throwIfAborted();const lease=localConnection(runtime,provider,id);yield* dispatch(runtime,lease,call,undefined,messages);}finally{release();}
+      }};
       const lease = localConnection(runtime, provider, id);
       return { model: info, stream: options => dispatch(runtime, lease, options, info.inputModalities.includes('image')?imgs(runtime.status()):undefined) };
     },

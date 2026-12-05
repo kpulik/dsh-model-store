@@ -85,7 +85,7 @@ async function fetchFile(j,f,request,signal){let url=new URL(`https://huggingfac
 async function writeAll(fd,buf){let pos=0;while(pos<buf.length){const {bytesWritten}=await fd.write(buf,pos,buf.length-pos);if(!bytesWritten)throw Error('Short snapshot write');pos+=bytesWritten;}}
 async function free(space,dir,size){const s=await space(dir,{bigint:true});if(BigInt(s.bavail)*BigInt(s.bsize)<BigInt(size))throw Error('Insufficient snapshot disk space');}
 export class SnapshotDownloads {
-  constructor(root,{request=fetch,space=fs.statfs,guardRoot}={}){this.guardRoot=guardRoot;this.root=path.resolve(root);this.request=request;this.space=space;this.jobs=new Map();this.closed=false;}
+  constructor(root,{request=fetch,space=fs.statfs,guardRoot,onPublished}={}){this.onPublished=onPublished;this.guardRoot=guardRoot;this.root=path.resolve(root);this.request=request;this.space=space;this.jobs=new Map();this.closed=false;}
   async init(){await(this.ready??=this.restore().catch(e=>{this.ready=null;throw e;}));}
   job(m){const id=key(m);return {id,m,root:this.root,dir:path.join(this.root,id),done:{},partial:null,status:'paused',received:0};}
   async restore(){
@@ -117,7 +117,7 @@ export class SnapshotDownloads {
          if(size!==f.size||h.digest('hex')!==oid(f))throw Error('Snapshot file digest or size mismatch');await fd.sync();const identity=stamp(await fd.stat({bigint:true}));await owned(p,identity);j.done[f.name]=identity;j.partial=null;await persist(j);
       }finally{await fd.close();}
     }
-    signal.throwIfAborted();await validateIndex(j.dir,j.m);await persist(j,true);j.operations=await actionsFor(j);j.status='completed';
+    signal.throwIfAborted();await validateIndex(j.dir,j.m);await persist(j,true);j.operations=await actionsFor(j);j.status='completed';this.onPublished?.();
   }
   async resume(id){await this.init();const j=this.jobs.get(id);if(!j)throw Error('Unknown snapshot');return this.start(j.m);}
   async pause(id){await this.init();const j=this.jobs.get(id);if(!j)throw Error('Unknown snapshot');j.ctrl?.abort();await j.task;return view(j);}

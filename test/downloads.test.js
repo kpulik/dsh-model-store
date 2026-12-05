@@ -18,7 +18,7 @@ async function setup(t) {
     await Promise.all(stores.map(s => s.close()))
     if (path.dirname(root) === os.tmpdir().replace(/\/$/, '') && path.basename(root).startsWith('dsh-model-store-test-')) await fs.rm(root, { recursive: true })
   })
-  return { root, open(request, space) { const s = new Downloads(root, { request, space }); stores.push(s); return s } }
+  return { root, open(request, space, onPublished) { const s = new Downloads(root, { request, space, onPublished }); stores.push(s); return s } }
 }
 async function wait(store, pred) {
   for (let i = 0; i < 350; i++) {
@@ -43,11 +43,11 @@ function hub(file, d = src) {
 
 test('deduplicates, publishes verified bytes, restores without network', async t => {
   const { open } = await setup(t); let calls = 0
-  const a = open(hub(() => { calls++; return new Response(body) }))
+  let published=0;const a = open(hub(() => { calls++; return new Response(body) }),undefined,()=>published++)
   const [j,k] = await Promise.all([a.start(src), a.start(src)])
   assert.equal(j.id, k.id)
   const done = await wait(a, j => j.status === 'completed')
-  assert.deepEqual(await fs.readFile(done.path), body); assert.equal(calls, 1)
+  assert.deepEqual(await fs.readFile(done.path), body); assert.equal(calls, 1); assert.equal(published,1)
   await a.close(); const b = open(() => assert.fail('unexpected network'))
   assert.deepEqual(await b.list(), [done]); assert.deepEqual(await b.start(src), done)
 })
